@@ -30,7 +30,8 @@
 #define C_MATCH    "\x1b[1;38;2;228;188;108m"
 #define C_SEL_BG   "\x1b[48;2;54;49;48m"
 #define C_INPUT_BG "\x1b[48;2;28;25;24m"
-#define C_CURSOR   "\x1b[48;2;212;128;136;38;2;28;25;24m"
+#define C_POP_BG   "\x1b[48;2;35;31;30m"
+#define C_BORDER   "\x1b[38;2;168;118;110m"
 
 #define MAX_SEARCH       256
 #define MAX_DEPTH_SEARCH 8
@@ -196,6 +197,11 @@ typedef struct {
     int            scroll;
     int            term_rows;
     int            term_cols;
+    char          *out_buf;
+    size_t         out_len;
+    char           out_title[128];
+    int            out_scroll;
+    bool           out_open;
     struct termios orig_term;
     bool           term_raw;
 } App;
@@ -1111,6 +1117,8 @@ static void sb_append_shell_quoted(StrBuf *sb, const char *path) {
     sb_puts(sb, "'");
 }
 
+static bool is_interactive_cmd(const char *cmd);
+
 static void run_shell_command(App *app, const char *cmd, const char *target_path) {
     const char *shell = getenv("SHELL");
     if (!shell || !*shell) shell = "/bin/sh";
@@ -1131,26 +1139,96 @@ static void run_shell_command(App *app, const char *cmd, const char *target_path
         sb_append_shell_quoted(&full, target_path);
     }
 
-    disable_raw_mode(app);
+    if (is_interactive_cmd(cmd)) {
+        disable_raw_mode(app);
+        pid_t pid = fork();
+        int status = 0;
+        if (pid == 0) {
+            (void)!chdir(app->root);
+            execl(shell, shell, "-c", full.data, (char *)NULL);
+            _exit(127);
+        } else if (pid > 0) {
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        free(full.data);
+        enable_raw_mode(app);
+        update_term_size(app);
+        app->search[0] = '\0';
+        app->search_len = 0;
+        app->selected = 0;
+        app->scroll = 0;
+        rebuild_rows(app);
+        return;
+    }
+
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        free(full.data);
+        return;
+    }
 
     pid_t pid = fork();
-    int status = 0;
     if (pid == 0) {
+        close(pfd[0]);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        if (pfd[1] > 2) close(pfd[1]);
+        (void)!chdir(app->root);
         execl(shell, shell, "-c", full.data, (char *)NULL);
         _exit(127);
-    } else if (pid > 0) {
+    }
+
+    close(pfd[1]);
+    StrBuf cap = {0};
+    char tmp[4096];
+    for (;;) {
+        ssize_t r = read(pfd[0], tmp, sizeof(tmp));
+        if (r > 0) {
+            if (cap.len < 65536) {
+                size_t keep = (size_t)r;
+                if (cap.len + keep > 65536) keep = 65536 - cap.len;
+                sb_append(&cap, tmp, keep);
+            }
+        } else if (r == 0 || (r < 0 && errno != EINTR)) {
+            break;
+        }
+    }
+    close(pfd[0]);
+
+    int status = 0;
+    if (pid > 0) {
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
 
-    free(full.data);
+    free(app->out_buf);
+    app->out_buf = NULL;
+    app->out_len = 0;
+    app->out_open = false;
+    app->out_scroll = 0;
 
-    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
-        char ch;
-        (void)!read(STDIN_FILENO, &ch, 1);
+    if (cap.len > 0) {
+        app->out_buf = cap.data;
+        app->out_len = cap.len;
+        snprintf(app->out_title, sizeof(app->out_title), "%s", cmd);
+        app->out_open = true;
+    } else if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        char msg[64];
+        int mn = snprintf(msg, sizeof(msg), "exit status %d", WEXITSTATUS(status));
+        free(cap.data);
+        app->out_buf = xstrdup(msg);
+        app->out_len = (size_t)(mn > 0 ? mn : 0);
+        snprintf(app->out_title, sizeof(app->out_title), "%s", cmd);
+        app->out_open = true;
+    } else {
+        free(cap.data);
     }
 
-    enable_raw_mode(app);
-    update_term_size(app);
+    free(full.data);
     app->search[0] = '\0';
     app->search_len = 0;
     app->selected = 0;
@@ -1244,6 +1322,188 @@ static void sb_append_name(StrBuf *sb, const char *name, const char *base_color,
         p += sp;
     }
 }
+
+static bool is_interactive_cmd(const char *cmd) {
+    static const char *const list[] = {
+        "vi", "vim", "nvim", "nano", "emacs", "less", "more", "man",
+        "top", "htop", "btop", "ranger", "lf", "mc", "fzf", "ssh",
+        "python", "python3", "node", "bash", "zsh", "fish", "sh", NULL
+    };
+    while (*cmd == ' ') cmd++;
+    const char *end = cmd;
+    while (*end && *end != ' ' && *end != '\t') end++;
+    const char *slash = end;
+    while (slash > cmd && slash[-1] != '/') slash--;
+    size_t len = (size_t)(end - slash);
+    for (int i = 0; list[i]; i++) {
+        if (strlen(list[i]) == len && strncmp(slash, list[i], len) == 0)
+            return true;
+    }
+    return false;
+}
+
+static size_t collect_out_lines(const char *buf, size_t len,
+                                const char ***starts_out, size_t **lens_out) {
+    size_t cap = 64, n = 0;
+    const char **starts = xmalloc(cap * sizeof(const char *));
+    size_t *lens = xmalloc(cap * sizeof(size_t));
+    size_t i = 0;
+    while (i < len) {
+        size_t s = i;
+        while (i < len && buf[i] != '\n') i++;
+        size_t l = i - s;
+        if (l > 0 && buf[s + l - 1] == '\r') l--;
+        if (n == cap) {
+            cap *= 2;
+            starts = xrealloc(starts, cap * sizeof(const char *));
+            lens = xrealloc(lens, cap * sizeof(size_t));
+        }
+        starts[n] = buf + s;
+        lens[n] = l;
+        n++;
+        if (i < len && buf[i] == '\n') i++;
+    }
+    *starts_out = starts;
+    *lens_out = lens;
+    return n;
+}
+
+static bool cp_is_wide(uint32_t cp) {
+    if (cp >= 0x1100u && cp <= 0x115Fu) return true;
+    if (cp >= 0x2E80u && cp <= 0x303Eu) return true;
+    if (cp >= 0x3040u && cp <= 0xA4CFu) return true;
+    if (cp >= 0xAC00u && cp <= 0xD7A3u) return true;
+    if (cp >= 0xF900u && cp <= 0xFAFFu) return true;
+    if (cp >= 0xFE10u && cp <= 0xFE6Fu) return true;
+    if (cp >= 0xFF00u && cp <= 0xFF60u) return true;
+    if (cp >= 0x1F300u && cp <= 0x1FAFFu) return true;
+    return false;
+}
+
+static void sb_append_utf8_clipped(StrBuf *sb, const char *s, size_t byte_len, size_t max_cols) {
+    size_t pos = 0;
+    size_t cols = 0;
+    while (pos < byte_len && cols < max_cols) {
+        if (s[pos] == '\x1b' && pos + 1 < byte_len && s[pos + 1] == '[') {
+            size_t start = pos;
+            pos += 2;
+            while (pos < byte_len) {
+                unsigned char ch = (unsigned char)s[pos++];
+                if (ch >= 0x40 && ch <= 0x7E) break;
+            }
+            sb_append(sb, s + start, pos - start);
+            continue;
+        }
+        if (s[pos] == '\t') {
+            size_t sp = 4 - (cols & 3);
+            if (cols + sp > max_cols) sp = max_cols - cols;
+            for (size_t k = 0; k < sp; k++) sb_append(sb, " ", 1);
+            cols += sp;
+            pos++;
+            continue;
+        }
+        size_t step = 1;
+        char tmp[5] = {0};
+        size_t rem = byte_len - pos;
+        size_t copy = rem < 4 ? rem : 4;
+        memcpy(tmp, s + pos, copy);
+        uint32_t cp = utf8_decode(tmp, &step);
+        if (step > rem) step = rem;
+        size_t w = cp_is_wide(cp) ? 2u : 1u;
+        if (cols + w > max_cols) break;
+        sb_append(sb, s + pos, step);
+        pos += step;
+        cols += w;
+    }
+}
+
+static void render_output_popup(App *app, StrBuf *sb) {
+    int tw = app->term_cols;
+    int th = app->term_rows;
+    if (tw < 16 || th < 6) return;
+
+    int box_w = tw - 6;
+    if (box_w > 110) box_w = 110;
+    if (box_w < 16) box_w = tw - 2;
+    int inner_w = box_w - 4;
+    if (inner_w < 8) inner_w = 8;
+
+    const char **starts = NULL;
+    size_t *lens = NULL;
+    size_t nlines = collect_out_lines(app->out_buf ? app->out_buf : "", app->out_len, &starts, &lens);
+
+    int max_body_h = th - 6;
+    if (max_body_h < 3) max_body_h = 3;
+    int body_h = (int)nlines;
+    if (body_h < 1) body_h = 1;
+    if (body_h > max_body_h) body_h = max_body_h;
+
+    int max_scroll = (int)nlines > body_h ? (int)nlines - body_h : 0;
+    if (app->out_scroll > max_scroll) app->out_scroll = max_scroll;
+    if (app->out_scroll < 0) app->out_scroll = 0;
+
+    int box_h = body_h + 2;
+    int top = (th - box_h) / 2;
+    if (top < 1) top = 1;
+    int left = (tw - box_w) / 2 + 1;
+    if (left < 1) left = 1;
+
+    char pos[48];
+    snprintf(pos, sizeof(pos), "\x1b[%d;%dH", top, left);
+    sb_puts(sb, pos);
+    sb_puts(sb, C_BORDER);
+    sb_puts(sb, "╭─ ");
+    size_t title_chars = utf8_strlen(app->out_title);
+    if ((int)title_chars > inner_w - 2) title_chars = (size_t)(inner_w - 2);
+    sb_puts(sb, C_DIR);
+    sb_append_utf8_clipped(sb, app->out_title, strlen(app->out_title), title_chars);
+    sb_puts(sb, C_BORDER);
+    sb_puts(sb, " ");
+    int dash_rem = box_w - 5 - (int)title_chars;
+    for (int i = 0; i < dash_rem; i++) sb_puts(sb, "─");
+    sb_puts(sb, "╮");
+    sb_puts(sb, C_RESET);
+
+    int right_col = left + box_w - 1;
+    for (int y = 0; y < body_h; y++) {
+        int row_y = top + 1 + y;
+        snprintf(pos, sizeof(pos), "\x1b[%d;%dH", row_y, left);
+        sb_puts(sb, pos);
+        sb_puts(sb, C_RESET);
+        sb_puts(sb, C_BORDER);
+        sb_puts(sb, "│");
+        for (int k = 0; k < box_w - 2; k++) sb_append(sb, " ", 1);
+        sb_puts(sb, "│");
+
+        int li = app->out_scroll + y;
+        if (li < (int)nlines && lens[li] > 0) {
+            snprintf(pos, sizeof(pos), "\x1b[%d;%dH", row_y, left + 2);
+            sb_puts(sb, pos);
+            sb_puts(sb, C_FILE);
+            sb_append_utf8_clipped(sb, starts[li], lens[li], (size_t)inner_w);
+            sb_puts(sb, C_RESET);
+        }
+
+        snprintf(pos, sizeof(pos), "\x1b[%d;%dH", row_y, right_col);
+        sb_puts(sb, pos);
+        sb_puts(sb, C_BORDER);
+        sb_puts(sb, "│");
+        sb_puts(sb, C_RESET);
+    }
+
+    snprintf(pos, sizeof(pos), "\x1b[%d;%dH", top + 1 + body_h, left);
+    sb_puts(sb, pos);
+    sb_puts(sb, C_BORDER);
+    sb_puts(sb, "╰");
+    for (int i = 0; i < box_w - 2; i++) sb_puts(sb, "─");
+    sb_puts(sb, "╯");
+    sb_puts(sb, C_RESET);
+
+    free(starts);
+    free(lens);
+}
+
+
 
 static void render(App *app) {
     int list_height = app->term_rows - 1;
@@ -1341,11 +1601,24 @@ static void render(App *app) {
             sb_append(sb, app->search, app->search_len);
         }
     }
-    sb_puts(sb, C_CURSOR);
-    sb_puts(sb, " ");
     sb_puts(sb, C_INPUT_BG);
     sb_puts(sb, "\x1b[K");
     sb_puts(sb, C_RESET);
+
+    if (app->out_open) {
+        render_output_popup(app, sb);
+        char hide_pos[48];
+        int hn = snprintf(hide_pos, sizeof(hide_pos), "\x1b[%d;1H\x1b[?25l", app->term_rows);
+        if (hn > 0) sb_append(sb, hide_pos, (size_t)hn);
+        (void)!write(STDOUT_FILENO, sb->data, sb->len);
+        return;
+    }
+
+    size_t col = utf8_strlen(app->search) + 1;
+    if ((int)col > app->term_cols) col = (size_t)app->term_cols;
+    char cur_pos[48];
+    int pn = snprintf(cur_pos, sizeof(cur_pos), "\x1b[%d;%zuH\x1b[?25h", app->term_rows, col);
+    if (pn > 0) sb_append(sb, cur_pos, (size_t)pn);
 
     (void)!write(STDOUT_FILENO, sb->data, sb->len);
 }
@@ -1378,6 +1651,7 @@ static void chdir_to(App *app, const char *path, bool record_history) {
         hist_push(app, app->root);
     }
 
+    (void)!chdir(resolved);
     snprintf(app->root, sizeof(app->root), "%s", resolved);
     app->search[0] = '\0';
     app->search_len = 0;
@@ -1437,6 +1711,51 @@ static void open_with_xdg(const char *path) {
     }
 }
 
+static void open_shell_at_selected(App *app) {
+    if (app->rows.len == 0) return;
+    const Row *r = &app->rows.items[app->selected];
+    char target_dir[PATH_MAX];
+    if (r->flags & (RF_ROOT | RF_UNLISTED | RF_DIR_TARGET)) {
+        snprintf(target_dir, sizeof(target_dir), "%s", r->path);
+    } else {
+        snprintf(target_dir, sizeof(target_dir), "%s", r->path);
+        char *slash = strrchr(target_dir, '/');
+        if (slash) {
+            if (slash == target_dir) target_dir[1] = '\0';
+            else *slash = '\0';
+        }
+    }
+
+    const char *shell = getenv("SHELL");
+    if (!shell || !*shell) shell = "/bin/sh";
+
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &app->orig_term);
+    const char *prep = "\x1b[0m\x1b[?25h\x1b[H\x1b[J";
+    (void)!write(STDOUT_FILENO, prep, strlen(prep));
+
+    pid_t pid = fork();
+    int status = 0;
+    if (pid == 0) {
+        (void)!chdir(target_dir);
+        execl(shell, shell, (char *)NULL);
+        _exit(127);
+    } else if (pid > 0) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+
+    struct termios raw = app->orig_term;
+    raw.c_iflag &= ~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw.c_oflag &= ~(tcflag_t)(OPOST);
+    raw.c_cflag |= (CS8);
+    raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 1;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    update_term_size(app);
+    (void)!chdir(app->root);
+    rebuild_rows(app);
+}
+
 static void activate_selected(App *app) {
     if (app->rows.len == 0) return;
     const Row *r = &app->rows.items[app->selected];
@@ -1476,6 +1795,39 @@ static void pop_word(App *app) {
 }
 
 static void handle_key(App *app, unsigned char c) {
+    if (app->out_open) {
+        if (c == 0x1b) {
+            unsigned char seq[4];
+            ssize_t n = read(STDIN_FILENO, &seq[0], 1);
+            if (n <= 0) {
+                app->out_open = false;
+                return;
+            }
+            if (seq[0] == '[') {
+                n = read(STDIN_FILENO, &seq[1], 1);
+                if (n > 0 && seq[1] == 'A') {
+                    if (app->out_scroll > 0) app->out_scroll--;
+                    return;
+                }
+                if (n > 0 && seq[1] == 'B') {
+                    app->out_scroll++;
+                    return;
+                }
+            }
+            app->out_open = false;
+            return;
+        }
+        if (c == 0x0b) {
+            if (app->out_scroll > 0) app->out_scroll--;
+            return;
+        }
+        if (c == 0x0a) {
+            app->out_scroll++;
+            return;
+        }
+        app->out_open = false;
+        return;
+    }
     if (c == 0x1b) {
         unsigned char seq[4];
         ssize_t n = read(STDIN_FILENO, &seq[0], 1);
@@ -1518,6 +1870,9 @@ static void handle_key(App *app, unsigned char c) {
         case 0x03:
         case 0x11:
             g_quit = 1;
+            return;
+        case 0x04:
+            open_shell_at_selected(app);
             return;
         case 0x0a:
             move_selection(app, 1);
@@ -1589,6 +1944,7 @@ static void app_cleanup(App *app) {
     }
     free(app->hist);
     free(app->rows.items);
+    free(app->out_buf);
     free(app->render_buf.data);
     arena_free(&app->row_arena);
 }
