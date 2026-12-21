@@ -34,6 +34,7 @@
 #define C_BORDER   "\x1b[38;2;168;118;110m"
 
 #define MAX_SEARCH       256
+#define MAX_TOKENS       32
 #define MAX_DEPTH_SEARCH 8
 #define MAX_SCAN_NODES   80000
 #define MAX_SEARCH_HITS  1500
@@ -41,6 +42,26 @@
 #define PEEK_ITEMS       3
 #define ARENA_BLOCK_SIZE (64u * 1024u)
 #define MAX_WORKERS      8
+#define LOCAL_Q_FLUSH    16
+
+static const unsigned char g_ascii_lower[256] = {
+    0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+    0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
+    0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,
+    0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,
+    0x40,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x5b,0x5c,0x5d,0x5e,0x5f,
+    0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x7b,0x7c,0x7d,0x7e,0x7f,
+    0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+    0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,
+    0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,
+    0xb0,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,
+    0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf,
+    0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,
+    0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,
+    0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff
+};
 
 typedef struct ArenaBlock {
     struct ArenaBlock *next;
@@ -89,7 +110,8 @@ static ArenaBlock *arena_new_block(size_t cap) {
 
 static void *arena_alloc(Arena *a, size_t size, size_t align) {
     if (!a->head) {
-        size_t cap = size + align > ARENA_BLOCK_SIZE ? size + align : ARENA_BLOCK_SIZE;
+        size_t need = size + align;
+        size_t cap = need > ARENA_BLOCK_SIZE ? need : ARENA_BLOCK_SIZE;
         a->head = arena_new_block(cap);
         a->cur = a->head;
     }
@@ -103,7 +125,8 @@ static void *arena_alloc(Arena *a, size_t size, size_t align) {
             a->cur = b;
             pos = 0;
         } else {
-            size_t cap = size > ARENA_BLOCK_SIZE ? size : ARENA_BLOCK_SIZE;
+            size_t need = size + align;
+            size_t cap = need > ARENA_BLOCK_SIZE ? need : ARENA_BLOCK_SIZE;
             ArenaBlock *nb = arena_new_block(cap);
             nb->next = b->next;
             b->next = nb;
@@ -116,16 +139,21 @@ static void *arena_alloc(Arena *a, size_t size, size_t align) {
     return b->data + pos;
 }
 
-static char *arena_strdup(Arena *a, const char *s) {
-    size_t n = strlen(s) + 1;
-    char *p = arena_alloc(a, n, 1);
-    memcpy(p, s, n);
+static char *arena_strdup_n(Arena *a, const char *s, size_t len) {
+    char *p = arena_alloc(a, len + 1, 1);
+    if (len > 0) memcpy(p, s, len);
+    p[len] = '\0';
     return p;
+}
+
+static char *arena_strdup(Arena *a, const char *s) {
+    return arena_strdup_n(a, s, strlen(s));
 }
 
 static void arena_reset(Arena *a) {
     if (!a->head) return;
     for (ArenaBlock *b = a->head; b; b = b->next) {
+        if (b->used == 0) break;
         b->used = 0;
     }
     a->cur = a->head;
@@ -147,8 +175,8 @@ typedef struct {
     const char *path;
     const char *link_target;
     uint64_t    branch_mask;
-    int         depth;
     int         score;
+    int16_t     depth;
     uint8_t     flags;
 } Row;
 
@@ -184,6 +212,108 @@ typedef struct {
 } DirEntry;
 
 typedef struct {
+    uint16_t off;
+    uint16_t len;
+    uint16_t cp_off;
+    uint16_t cp_len;
+} QueryToken;
+
+typedef struct {
+    char       raw[MAX_SEARCH];
+    char       folded[MAX_SEARCH];
+    uint32_t   cps[MAX_SEARCH];
+    uint32_t   tok_cps[MAX_SEARCH];
+    QueryToken tokens[MAX_TOKENS];
+    uint16_t   raw_len;
+    uint16_t   cp_len;
+    uint16_t   ntokens;
+    bool       case_sens;
+    bool       is_ascii;
+} CompiledQuery;
+
+typedef struct {
+    const char *rel;
+    const char *path;
+    const char *link_target;
+    int         score;
+    uint16_t    name_off;
+    uint16_t    rel_len;
+    uint16_t    path_len;
+    uint8_t     flags;
+} SearchHit;
+
+typedef struct {
+    const char *dir_path;
+    const char *rel_prefix;
+    uint16_t    dir_len;
+    uint16_t    rel_len;
+    int16_t     depth;
+} QueueItem;
+
+typedef struct SNode {
+    const char    *name;
+    const char    *path;
+    const char    *link_target;
+    struct SNode  *first_child;
+    struct SNode  *next_sibling;
+    struct SNode **sorted_children;
+    uint32_t       name_len;
+    uint32_t       child_len;
+    int            self_score;
+    int            best_score;
+    uint8_t        flags;
+} SNode;
+
+typedef struct {
+    const SNode *parent;
+    SNode       *node;
+    uint32_t     hash;
+} HashSlot;
+
+typedef struct {
+    HashSlot *slots;
+    size_t    cap;
+    size_t    len;
+} SNodeMap;
+
+struct SearchPool;
+
+typedef struct {
+    struct SearchPool *pool;
+    Arena              arena;
+    SearchHit         *hits;
+    size_t             hits_len;
+    size_t             hits_cap;
+    QueueItem         *local_q;
+    size_t             local_q_len;
+    size_t             local_q_cap;
+} WorkerArg;
+
+typedef struct SearchPool {
+    pthread_t       *threads;
+    WorkerArg       *args;
+    int              nworkers;
+    bool             initialized;
+    QueueItem       *q;
+    size_t           q_head;
+    size_t           q_tail;
+    size_t           q_cap;
+    int              active_workers;
+    int              workers_done;
+    int              scanned;
+    int              hits_total;
+    bool             stop;
+    bool             shutdown;
+    uint64_t         generation;
+    CompiledQuery    cq;
+    Arena            tree_arena;
+    SNodeMap         node_map;
+    pthread_mutex_t  mu;
+    pthread_cond_t   cv_work;
+    pthread_cond_t   cv_done;
+} SearchPool;
+
+typedef struct {
     char           root[PATH_MAX];
     char           search[MAX_SEARCH];
     size_t         search_len;
@@ -193,6 +323,7 @@ typedef struct {
     Arena          row_arena;
     RowList        rows;
     StrBuf         render_buf;
+    SearchPool     pool;
     int            selected;
     int            scroll;
     int            term_rows;
@@ -209,27 +340,31 @@ typedef struct {
 static volatile sig_atomic_t g_resized = 0;
 static volatile sig_atomic_t g_quit    = 0;
 
-static void join_path(char *out, size_t out_sz, const char *dir, const char *name) {
-    if (out_sz == 0) return;
-    size_t dlen = strlen(dir);
-    size_t nlen = strlen(name);
+static inline bool is_dot_entry(const char *name) {
+    return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+}
+
+static size_t join_path_n(char *out, size_t out_sz, const char *dir, size_t dlen,
+                          const char *name, size_t nlen) {
+    if (out_sz == 0) return 0;
     if (dlen == 1 && dir[0] == '/') {
-        size_t copy = nlen < out_sz - 1 ? nlen : out_sz - 1;
+        size_t copy = nlen < out_sz - 2 ? nlen : out_sz - 2;
         out[0] = '/';
         memcpy(out + 1, name, copy);
         out[1 + copy] = '\0';
-    } else {
-        size_t pos = dlen < out_sz - 1 ? dlen : out_sz - 1;
-        memcpy(out, dir, pos);
-        if (pos < out_sz - 1) out[pos++] = '/';
-        size_t rem = out_sz - 1 - pos;
-        size_t copy = nlen < rem ? nlen : rem;
-        memcpy(out + pos, name, copy);
-        out[pos + copy] = '\0';
+        return 1 + copy;
     }
+    size_t pos = dlen < out_sz - 1 ? dlen : out_sz - 1;
+    memcpy(out, dir, pos);
+    if (pos < out_sz - 1) out[pos++] = '/';
+    size_t rem = out_sz - 1 - pos;
+    size_t copy = nlen < rem ? nlen : rem;
+    memcpy(out + pos, name, copy);
+    out[pos + copy] = '\0';
+    return pos + copy;
 }
 
-static uint32_t utf8_decode(const char *s, size_t *step) {
+static inline uint32_t utf8_decode(const char *s, size_t *step) {
     unsigned char c = (unsigned char)s[0];
     if (c < 0x80) {
         *step = 1;
@@ -256,14 +391,14 @@ static uint32_t utf8_decode(const char *s, size_t *step) {
     return c;
 }
 
-static bool cp_is_upper(uint32_t cp) {
+static inline bool cp_is_upper(uint32_t cp) {
     if (cp >= 'A' && cp <= 'Z') return true;
     if (cp >= 0x0410u && cp <= 0x042Fu) return true;
     if (cp == 0x0401u) return true;
     return false;
 }
 
-static uint32_t cp_to_lower(uint32_t cp) {
+static inline uint32_t cp_to_lower(uint32_t cp) {
     if (cp >= 'A' && cp <= 'Z') return cp + 32u;
     if (cp >= 0x0410u && cp <= 0x042Fu) return cp + 0x20u;
     if (cp == 0x0401u) return 0x0451u;
@@ -281,12 +416,22 @@ static bool query_is_case_sensitive(const char *q) {
     return false;
 }
 
-static bool cp_eq(uint32_t a, uint32_t b, bool case_sens) {
+static inline bool cp_eq(uint32_t a, uint32_t b, bool case_sens) {
     return case_sens ? (a == b) : (cp_to_lower(a) == cp_to_lower(b));
 }
 
 static int cmp_utf8_ci(const char *a, const char *b) {
     while (*a && *b) {
+        unsigned char ua = (unsigned char)*a;
+        unsigned char ub = (unsigned char)*b;
+        if (ua < 0x80 && ub < 0x80) {
+            unsigned char la = g_ascii_lower[ua];
+            unsigned char lb = g_ascii_lower[ub];
+            if (la != lb) return (la < lb) ? -1 : 1;
+            a++;
+            b++;
+            continue;
+        }
         size_t sa = 1, sb = 1;
         uint32_t ca = cp_to_lower(utf8_decode(a, &sa));
         uint32_t cb = cp_to_lower(utf8_decode(b, &sb));
@@ -299,15 +444,157 @@ static int cmp_utf8_ci(const char *a, const char *b) {
     return 0;
 }
 
+static size_t utf8_strlen_n(const char *s, size_t byte_len) {
+    size_t n = 0;
+    for (size_t i = 0; i < byte_len; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) n++;
+    }
+    return n;
+}
+
 static size_t utf8_strlen(const char *s) {
     size_t n = 0;
     while (*s) {
-        size_t step = 1;
-        (void)utf8_decode(s, &step);
-        s += step;
-        n++;
+        if (((unsigned char)*s & 0xC0) != 0x80) n++;
+        s++;
     }
     return n;
+}
+
+static inline bool is_sep_char(char c) {
+    return c == '/' || c == '\\' || c == ' ' || c == '.' || c == '_' || c == '-';
+}
+
+static inline bool is_tok_sep(char c) {
+    return c == '/' || c == '\\' || c == ' ' || c == '.';
+}
+
+static void compile_query(CompiledQuery *cq, const char *q) {
+    size_t qlen = strlen(q);
+    if (qlen >= MAX_SEARCH) qlen = MAX_SEARCH - 1;
+    memcpy(cq->raw, q, qlen);
+    cq->raw[qlen] = '\0';
+    cq->raw_len = (uint16_t)qlen;
+    cq->case_sens = false;
+    cq->is_ascii = true;
+    cq->cp_len = 0;
+    cq->ntokens = 0;
+
+    for (size_t i = 0; i < qlen; i++) {
+        unsigned char c = (unsigned char)cq->raw[i];
+        if (c >= 0x80) cq->is_ascii = false;
+        if (c >= 'A' && c <= 'Z') cq->case_sens = true;
+    }
+
+    if (!cq->is_ascii) {
+        size_t pos = 0;
+        while (pos < qlen) {
+            size_t step = 1;
+            uint32_t cp = utf8_decode(cq->raw + pos, &step);
+            if (cp_is_upper(cp)) cq->case_sens = true;
+            pos += step;
+        }
+    }
+
+    size_t pos = 0;
+    while (pos < qlen && cq->cp_len < MAX_SEARCH - 1) {
+        size_t step = 1;
+        uint32_t cp = utf8_decode(cq->raw + pos, &step);
+        cq->cps[cq->cp_len++] = cq->case_sens ? cp : cp_to_lower(cp);
+        pos += step;
+    }
+
+    if (cq->is_ascii) {
+        for (size_t i = 0; i < qlen; i++) {
+            unsigned char c = (unsigned char)cq->raw[i];
+            cq->folded[i] = cq->case_sens ? (char)c : (char)g_ascii_lower[c];
+        }
+        cq->folded[qlen] = '\0';
+    } else {
+        memcpy(cq->folded, cq->raw, qlen + 1);
+    }
+
+    size_t tpos = 0;
+    uint16_t tok_cp_pos = 0;
+    while (tpos < qlen && cq->ntokens < MAX_TOKENS) {
+        while (tpos < qlen && is_tok_sep(cq->raw[tpos])) tpos++;
+        if (tpos >= qlen) break;
+        size_t start = tpos;
+        uint16_t cp_start = tok_cp_pos;
+        while (tpos < qlen && !is_tok_sep(cq->raw[tpos])) {
+            size_t step = 1;
+            uint32_t cp = utf8_decode(cq->raw + tpos, &step);
+            if (tok_cp_pos < MAX_SEARCH - 1) {
+                cq->tok_cps[tok_cp_pos++] = cq->case_sens ? cp : cp_to_lower(cp);
+            }
+            tpos += step;
+        }
+        QueryToken *tk = &cq->tokens[cq->ntokens++];
+        tk->off = (uint16_t)start;
+        tk->len = (uint16_t)(tpos - start);
+        tk->cp_off = cp_start;
+        tk->cp_len = (uint16_t)(tok_cp_pos - cp_start);
+    }
+}
+
+static const char *find_substr_ascii(const char *hay, size_t hlen,
+                                     const char *ndl, size_t nlen,
+                                     bool case_sens) {
+    if (nlen == 0) return hay;
+    if (nlen > hlen) return NULL;
+    size_t limit = hlen - nlen;
+    unsigned char first = (unsigned char)ndl[0];
+    if (case_sens) {
+        const char *p = hay;
+        const char *end = hay + limit + 1;
+        while (p < end) {
+            const char *m = memchr(p, (int)first, (size_t)(end - p));
+            if (!m) return NULL;
+            if (nlen == 1 || memcmp(m + 1, ndl + 1, nlen - 1) == 0) return m;
+            p = m + 1;
+        }
+        return NULL;
+    }
+    for (size_t i = 0; i <= limit; i++) {
+        if (g_ascii_lower[(unsigned char)hay[i]] != first) continue;
+        size_t j = 1;
+        while (j < nlen && g_ascii_lower[(unsigned char)hay[i + j]] == (unsigned char)ndl[j]) {
+            j++;
+        }
+        if (j == nlen) return hay + i;
+    }
+    return NULL;
+}
+
+static const char *find_substr_cps(const char *hay, const uint32_t *ndl_cps,
+                                   size_t ncp, bool case_sens, size_t *match_bytes) {
+    if (ncp == 0) {
+        if (match_bytes) *match_bytes = 0;
+        return hay;
+    }
+    uint32_t first = ndl_cps[0];
+    for (const char *h = hay; *h; ) {
+        size_t sh = 1;
+        uint32_t ch = utf8_decode(h, &sh);
+        uint32_t cf = case_sens ? ch : cp_to_lower(ch);
+        if (cf == first) {
+            const char *hp = h + sh;
+            size_t k = 1;
+            while (k < ncp && *hp) {
+                size_t s2 = 1;
+                uint32_t c2 = utf8_decode(hp, &s2);
+                if ((case_sens ? c2 : cp_to_lower(c2)) != ndl_cps[k]) break;
+                hp += s2;
+                k++;
+            }
+            if (k == ncp) {
+                if (match_bytes) *match_bytes = (size_t)(hp - h);
+                return h;
+            }
+        }
+        h += sh;
+    }
+    return NULL;
 }
 
 static const char *find_substr_smart(const char *haystack, const char *needle,
@@ -336,6 +623,203 @@ static const char *find_substr_smart(const char *haystack, const char *needle,
         h += step;
     }
     return NULL;
+}
+
+static int fuzzy_score_str_ascii(const char *text, size_t tlen,
+                                 const char *folded_q, size_t qlen,
+                                 int base_bonus, bool case_sens) {
+    if (qlen == 0) return 1;
+    if (qlen > tlen) return 0;
+
+    const char *sub = find_substr_ascii(text, tlen, folded_q, qlen, case_sens);
+    if (sub) {
+        int score = 300 + base_bonus;
+        if (sub == text) score += 100;
+        else if (is_sep_char(sub[-1])) score += 50;
+        score -= (int)utf8_strlen_n(text, tlen);
+        return score > 1 ? score : 1;
+    }
+
+    int score = base_bonus;
+    int consec = 0;
+    size_t qi = 0;
+    size_t prev_end = (size_t)-1;
+
+    for (size_t i = 0; i < tlen && qi < qlen; i++) {
+        unsigned char c = (unsigned char)text[i];
+        unsigned char fc = case_sens ? c : g_ascii_lower[c];
+        if (fc == (unsigned char)folded_q[qi]) {
+            score += 12;
+            if (prev_end == i) {
+                consec++;
+                score += 18 * consec;
+            } else {
+                consec = 0;
+            }
+            if (i == 0 || is_sep_char(text[i - 1])) {
+                score += 16;
+            }
+            prev_end = i + 1;
+            qi++;
+        }
+    }
+
+    if (qi != qlen) return 0;
+    score -= (int)(utf8_strlen_n(text, tlen) / 3);
+    return score > 1 ? score : 1;
+}
+
+static int fuzzy_score_str_utf8(const char *text, size_t tlen,
+                                const uint32_t *q_cps, size_t q_len,
+                                int base_bonus, bool case_sens) {
+    if (q_len == 0) return 1;
+
+    size_t match_bytes = 0;
+    const char *sub = find_substr_cps(text, q_cps, q_len, case_sens, &match_bytes);
+    if (sub) {
+        int score = 300 + base_bonus;
+        if (sub == text) score += 100;
+        else if (is_sep_char(sub[-1])) score += 50;
+        score -= (int)utf8_strlen_n(text, tlen);
+        return score > 1 ? score : 1;
+    }
+
+    int score = base_bonus;
+    int consec = 0;
+    const char *p = text;
+    const char *end = text + tlen;
+    size_t qi = 0;
+    const char *prev_end = NULL;
+
+    while (p < end && qi < q_len) {
+        size_t sp = 1;
+        uint32_t cp = utf8_decode(p, &sp);
+        uint32_t cf = case_sens ? cp : cp_to_lower(cp);
+        if (cf == q_cps[qi]) {
+            score += 12;
+            if (prev_end && p == prev_end) {
+                consec++;
+                score += 18 * consec;
+            } else {
+                consec = 0;
+            }
+            if (p == text || is_sep_char(p[-1])) {
+                score += 16;
+            }
+            prev_end = p + sp;
+            qi++;
+        }
+        p += sp;
+    }
+
+    if (qi != q_len) return 0;
+    score -= (int)(utf8_strlen_n(text, tlen) / 3);
+    return score > 1 ? score : 1;
+}
+
+static int fuzzy_score_entry_compiled(const char *rel_path, size_t rel_len,
+                                      const char *name, size_t name_len,
+                                      const CompiledQuery *cq) {
+    if (cq->raw_len == 0) return 1;
+
+    bool has_prefix = (rel_path != name);
+    int sc;
+
+    if (cq->is_ascii) {
+        sc = fuzzy_score_str_ascii(name, name_len, cq->folded, cq->raw_len, 120, cq->case_sens);
+        if (sc > 0) return sc;
+        if (!has_prefix) return 0;
+
+        sc = fuzzy_score_str_ascii(rel_path, rel_len, cq->folded, cq->raw_len, 0, cq->case_sens);
+        if (sc > 0) return sc;
+
+        if (cq->ntokens == 0) return 0;
+
+        int total = 0;
+        const char *cursor = rel_path;
+        const char *rend = rel_path + rel_len;
+        for (uint16_t t = 0; t < cq->ntokens; t++) {
+            const QueryToken *tk = &cq->tokens[t];
+            const char *tok = cq->folded + tk->off;
+            size_t tlen = tk->len;
+            size_t rem = (size_t)(rend - cursor);
+            const char *hit = find_substr_ascii(cursor, rem, tok, tlen, cq->case_sens);
+            if (hit) {
+                int bonus = (hit == cursor || is_sep_char(hit[-1])) ? 40 : 15;
+                total += 80 + bonus;
+                cursor = hit + tlen;
+            } else {
+                const char *p = cursor;
+                size_t qi = 0;
+                const char *prev_end = NULL;
+                int sub_sc = 0;
+                while (p < rend && qi < tlen) {
+                    unsigned char c = (unsigned char)*p;
+                    unsigned char fc = cq->case_sens ? c : g_ascii_lower[c];
+                    if (fc == (unsigned char)tok[qi]) {
+                        sub_sc += 10;
+                        if (prev_end && p == prev_end) sub_sc += 12;
+                        if (p == rel_path || is_sep_char(p[-1])) sub_sc += 10;
+                        prev_end = p + 1;
+                        qi++;
+                    }
+                    p++;
+                }
+                if (qi != tlen) return 0;
+                total += sub_sc;
+                cursor = p;
+            }
+        }
+        total -= (int)(utf8_strlen_n(rel_path, rel_len) / 4);
+        return total > 1 ? total : 1;
+    }
+
+    sc = fuzzy_score_str_utf8(name, name_len, cq->cps, cq->cp_len, 120, cq->case_sens);
+    if (sc > 0) return sc;
+    if (!has_prefix) return 0;
+
+    sc = fuzzy_score_str_utf8(rel_path, rel_len, cq->cps, cq->cp_len, 0, cq->case_sens);
+    if (sc > 0) return sc;
+
+    if (cq->ntokens == 0) return 0;
+
+    int total = 0;
+    const char *cursor = rel_path;
+    const char *rend = rel_path + rel_len;
+    for (uint16_t t = 0; t < cq->ntokens; t++) {
+        const QueryToken *tk = &cq->tokens[t];
+        const uint32_t *tcps = cq->tok_cps + tk->cp_off;
+        size_t tcp_len = tk->cp_len;
+        size_t match_bytes = 0;
+        const char *hit = find_substr_cps(cursor, tcps, tcp_len, cq->case_sens, &match_bytes);
+        if (hit) {
+            int bonus = (hit == cursor || is_sep_char(hit[-1])) ? 40 : 15;
+            total += 80 + bonus;
+            cursor = hit + match_bytes;
+        } else {
+            const char *p = cursor;
+            size_t qi = 0;
+            const char *prev_end = NULL;
+            int sub_sc = 0;
+            while (p < rend && qi < tcp_len) {
+                size_t sp = 1;
+                uint32_t cp = utf8_decode(p, &sp);
+                if ((cq->case_sens ? cp : cp_to_lower(cp)) == tcps[qi]) {
+                    sub_sc += 10;
+                    if (prev_end && p == prev_end) sub_sc += 12;
+                    if (p == rel_path || is_sep_char(p[-1])) sub_sc += 10;
+                    prev_end = p + sp;
+                    qi++;
+                }
+                p += sp;
+            }
+            if (qi != tcp_len) return 0;
+            total += sub_sc;
+            cursor = p;
+        }
+    }
+    total -= (int)(utf8_strlen_n(rel_path, rel_len) / 4);
+    return total > 1 ? total : 1;
 }
 
 static Row *row_list_push(RowList *rl) {
@@ -424,40 +908,63 @@ static DirEntry *read_dir_sorted(const char *dir_path, size_t *out_count, Arena 
     DIR *dp = opendir(dir_path);
     if (!dp) return NULL;
 
+    size_t dlen = strlen(dir_path);
     size_t cap = 32;
     size_t len = 0;
     DirEntry *list = xmalloc(cap * sizeof(DirEntry));
 
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
+        const char *dname = de->d_name;
+        if (is_dot_entry(dname)) continue;
         if (len == cap) {
             cap *= 2;
             list = xrealloc(list, cap * sizeof(DirEntry));
         }
 
+        size_t nlen = strlen(dname);
         char full[PATH_MAX];
-        join_path(full, sizeof(full), dir_path, de->d_name);
+        size_t flen = join_path_n(full, sizeof(full), dir_path, dlen, dname, nlen);
 
-        struct stat lst;
-        if (lstat(full, &lst) != 0)
-            continue;
+        bool is_dir = false;
+        bool is_symlink = false;
+        bool is_dir_target = false;
+        bool type_known = false;
+
+#if defined(DT_DIR) && defined(DT_REG) && defined(DT_LNK)
+        if (de->d_type == DT_DIR) {
+            is_dir = true;
+            is_dir_target = true;
+            type_known = true;
+        } else if (de->d_type == DT_REG) {
+            type_known = true;
+        } else if (de->d_type == DT_LNK) {
+            is_symlink = true;
+            type_known = true;
+        }
+#endif
+        if (!type_known) {
+            struct stat lst;
+            if (lstat(full, &lst) != 0) continue;
+            is_dir = S_ISDIR(lst.st_mode);
+            is_symlink = S_ISLNK(lst.st_mode);
+            is_dir_target = is_dir;
+        }
 
         DirEntry *e = &list[len++];
-        e->name = arena_strdup(a, de->d_name);
-        e->path = arena_strdup(a, full);
-        e->is_symlink = S_ISLNK(lst.st_mode);
-        e->is_dir = S_ISDIR(lst.st_mode);
-        e->is_dir_target = e->is_dir;
+        e->name = arena_strdup_n(a, dname, nlen);
+        e->path = arena_strdup_n(a, full, flen);
+        e->is_symlink = is_symlink;
+        e->is_dir = is_dir;
+        e->is_dir_target = is_dir_target;
         e->link_target = NULL;
 
-        if (e->is_symlink) {
+        if (is_symlink) {
             char target[PATH_MAX];
             ssize_t r = readlink(full, target, sizeof(target) - 1);
             if (r > 0) {
                 target[r] = '\0';
-                e->link_target = arena_strdup(a, target);
+                e->link_target = arena_strdup_n(a, target, (size_t)r);
             }
             struct stat tst;
             if (stat(full, &tst) == 0 && S_ISDIR(tst.st_mode)) {
@@ -480,129 +987,13 @@ static bool dir_has_children(const char *dir_path) {
     struct dirent *de;
     bool found = false;
     while ((de = readdir(dp)) != NULL) {
-        if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0) {
+        if (!is_dot_entry(de->d_name)) {
             found = true;
             break;
         }
     }
     closedir(dp);
     return found;
-}
-
-static bool is_sep_char(char c) {
-    return c == '/' || c == '\\' || c == ' ' || c == '.' || c == '_' || c == '-';
-}
-
-static int fuzzy_score_str(const char *text, const char *query,
-                           int base_bonus, bool case_sens) {
-    if (!query || !*query) return 1;
-
-    size_t match_bytes = 0;
-    const char *sub = find_substr_smart(text, query, case_sens, &match_bytes);
-    if (sub) {
-        int score = 300 + base_bonus;
-        if (sub == text) score += 100;
-        else if (is_sep_char(sub[-1])) score += 50;
-        score -= (int)utf8_strlen(text);
-        return score > 1 ? score : 1;
-    }
-
-    int score = base_bonus;
-    int consec = 0;
-    const char *p = text;
-    const char *q = query;
-    const char *prev_end = NULL;
-
-    while (*p && *q) {
-        size_t sp = 1, sq = 1;
-        uint32_t cp = utf8_decode(p, &sp);
-        uint32_t cq = utf8_decode(q, &sq);
-        if (cp_eq(cp, cq, case_sens)) {
-            score += 12;
-            if (prev_end && p == prev_end) {
-                consec++;
-                score += 18 * consec;
-            } else {
-                consec = 0;
-            }
-            if (p == text || is_sep_char(p[-1])) {
-                score += 16;
-            }
-            prev_end = p + sp;
-            q += sq;
-        }
-        p += sp;
-    }
-
-    if (*q != '\0') return 0;
-    score -= (int)(utf8_strlen(text) / 3);
-    return score > 1 ? score : 1;
-}
-
-static int fuzzy_score_entry(const char *rel_path, const char *name, const char *query) {
-    if (!query || !*query) return 1;
-
-    bool case_sens = query_is_case_sensitive(query);
-
-    int sc = fuzzy_score_str(name, query, 120, case_sens);
-    if (sc > 0) return sc;
-
-    sc = fuzzy_score_str(rel_path, query, 0, case_sens);
-    if (sc > 0) return sc;
-
-    char qcopy[MAX_SEARCH];
-    snprintf(qcopy, sizeof(qcopy), "%s", query);
-
-    int total = 0;
-    int parts = 0;
-    const char *cursor = rel_path;
-    char *tok = qcopy;
-
-    while (*tok) {
-        while (*tok == '/' || *tok == '\\' || *tok == ' ' || *tok == '.') tok++;
-        if (!*tok) break;
-        char *end = tok;
-        while (*end && *end != '/' && *end != '\\' && *end != ' ' && *end != '.') end++;
-        char saved = *end;
-        *end = '\0';
-
-        size_t match_bytes = 0;
-        const char *hit = find_substr_smart(cursor, tok, case_sens, &match_bytes);
-        if (hit) {
-            int bonus = (hit == cursor || is_sep_char(hit[-1])) ? 40 : 15;
-            total += 80 + bonus;
-            cursor = hit + match_bytes;
-        } else {
-            const char *p = cursor;
-            const char *q = tok;
-            const char *prev_end = NULL;
-            int sub_sc = 0;
-            while (*p && *q) {
-                size_t sp = 1, sq = 1;
-                uint32_t cp = utf8_decode(p, &sp);
-                uint32_t cq = utf8_decode(q, &sq);
-                if (cp_eq(cp, cq, case_sens)) {
-                    sub_sc += 10;
-                    if (prev_end && p == prev_end) sub_sc += 12;
-                    if (p == rel_path || is_sep_char(p[-1])) sub_sc += 10;
-                    prev_end = p + sp;
-                    q += sq;
-                }
-                p += sp;
-            }
-            if (*q != '\0') return 0;
-            total += sub_sc;
-            cursor = p;
-        }
-
-        parts++;
-        *end = saved;
-        tok = end;
-    }
-
-    if (parts == 0) return 0;
-    total -= (int)(utf8_strlen(rel_path) / 4);
-    return total > 1 ? total : 1;
 }
 
 static void build_browse_dir(App *app, const char *dir_path, int depth,
@@ -627,7 +1018,7 @@ static void build_browse_dir(App *app, const char *dir_path, int depth,
         r->name = arena_strdup(&app->row_arena, e->name);
         r->path = arena_strdup(&app->row_arena, e->path);
         r->link_target = e->link_target ? arena_strdup(&app->row_arena, e->link_target) : NULL;
-        r->depth = depth;
+        r->depth = (int16_t)depth;
         r->branch_mask = mask;
         if (e->is_dir) r->flags |= RF_DIR;
         if (e->is_dir_target) r->flags |= RF_DIR_TARGET;
@@ -649,10 +1040,10 @@ static void build_browse_dir(App *app, const char *dir_path, int depth,
     if (show_unlisted) {
         Row *r = row_list_push(&app->rows);
         char buf[64];
-        snprintf(buf, sizeof(buf), "%zu unlisted", count - limit);
-        r->name = arena_strdup(&app->row_arena, buf);
+        int bn = snprintf(buf, sizeof(buf), "%zu unlisted", count - limit);
+        r->name = arena_strdup_n(&app->row_arena, buf, bn > 0 ? (size_t)bn : 0);
         r->path = arena_strdup(&app->row_arena, dir_path);
-        r->depth = depth;
+        r->depth = (int16_t)depth;
         r->branch_mask = mask;
         r->flags = RF_UNLISTED | RF_LAST;
     }
@@ -661,262 +1052,335 @@ static void build_browse_dir(App *app, const char *dir_path, int depth,
     arena_free(&tmp);
 }
 
-typedef struct {
-    const char *rel;
-    const char *name;
-    const char *path;
-    const char *link_target;
-    int         score;
-    uint8_t     flags;
-} SearchHit;
-
-typedef struct {
-    char *dir_path;
-    char *rel_prefix;
-    int   depth;
-} QueueItem;
-
-typedef struct {
-    QueueItem      *q;
-    size_t          q_head;
-    size_t          q_tail;
-    size_t          q_cap;
-    int             active_workers;
-    int             scanned;
-    int             hits_total;
-    bool            stop;
-    const char     *query;
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-} SearchCtx;
-
-typedef struct {
-    SearchCtx *ctx;
-    Arena      arena;
-    SearchHit *hits;
-    size_t     hits_len;
-    size_t     hits_cap;
-} WorkerArg;
-
-static void worker_push_hit(WorkerArg *wa, const char *rel, const char *name,
-                            const char *path, const char *link_target,
+static void worker_push_hit(WorkerArg *wa, const char *rel, size_t rel_len,
+                            size_t name_off, const char *path, size_t path_len,
+                            const char *link_target, size_t link_len,
                             uint8_t flags, int score) {
     if (wa->hits_len == wa->hits_cap) {
         wa->hits_cap = wa->hits_cap ? wa->hits_cap * 2 : 64;
         wa->hits = xrealloc(wa->hits, wa->hits_cap * sizeof(SearchHit));
     }
     SearchHit *h = &wa->hits[wa->hits_len++];
-    h->rel = arena_strdup(&wa->arena, rel);
-    h->name = arena_strdup(&wa->arena, name);
-    h->path = arena_strdup(&wa->arena, path);
-    h->link_target = link_target ? arena_strdup(&wa->arena, link_target) : NULL;
+    h->rel = arena_strdup_n(&wa->arena, rel, rel_len);
+    h->path = arena_strdup_n(&wa->arena, path, path_len);
+    h->link_target = link_target ? arena_strdup_n(&wa->arena, link_target, link_len) : NULL;
+    h->name_off = (uint16_t)name_off;
+    h->rel_len = (uint16_t)rel_len;
+    h->path_len = (uint16_t)path_len;
     h->flags = flags;
     h->score = score;
 }
 
-static void ctx_push_dir(SearchCtx *ctx, const char *dir_path,
-                         const char *rel_prefix, int depth) {
-    if (ctx->q_tail == ctx->q_cap) {
-        ctx->q_cap = ctx->q_cap ? ctx->q_cap * 2 : 256;
-        ctx->q = xrealloc(ctx->q, ctx->q_cap * sizeof(QueueItem));
+static void worker_push_local_dir(WorkerArg *wa, const char *full, size_t flen,
+                                  const char *rel, size_t rlen, int depth) {
+    if (wa->local_q_len == wa->local_q_cap) {
+        wa->local_q_cap = wa->local_q_cap ? wa->local_q_cap * 2 : 32;
+        wa->local_q = xrealloc(wa->local_q, wa->local_q_cap * sizeof(QueueItem));
     }
-    ctx->q[ctx->q_tail].dir_path = xstrdup(dir_path);
-    ctx->q[ctx->q_tail].rel_prefix = xstrdup(rel_prefix);
-    ctx->q[ctx->q_tail].depth = depth;
-    ctx->q_tail++;
-    pthread_cond_signal(&ctx->cv);
+    QueueItem *qi = &wa->local_q[wa->local_q_len++];
+    qi->dir_path = arena_strdup_n(&wa->arena, full, flen);
+    qi->rel_prefix = arena_strdup_n(&wa->arena, rel, rlen);
+    qi->dir_len = (uint16_t)flen;
+    qi->rel_len = (uint16_t)rlen;
+    qi->depth = (int16_t)depth;
+}
+
+static void pool_flush_local_q(SearchPool *pool, WorkerArg *wa) {
+    if (wa->local_q_len == 0) return;
+    pthread_mutex_lock(&pool->mu);
+    if (!pool->stop && pool->scanned < MAX_SCAN_NODES &&
+        pool->hits_total < MAX_SEARCH_HITS) {
+        if (pool->q_head == pool->q_tail) {
+            pool->q_head = 0;
+            pool->q_tail = 0;
+        }
+        size_t need = pool->q_tail + wa->local_q_len;
+        if (need > pool->q_cap) {
+            size_t ncap = pool->q_cap ? pool->q_cap * 2 : 256;
+            while (ncap < need) ncap *= 2;
+            pool->q = xrealloc(pool->q, ncap * sizeof(QueueItem));
+            pool->q_cap = ncap;
+        }
+        memcpy(pool->q + pool->q_tail, wa->local_q, wa->local_q_len * sizeof(QueueItem));
+        pool->q_tail += wa->local_q_len;
+        if (wa->local_q_len == 1) {
+            pthread_cond_signal(&pool->cv_work);
+        } else {
+            pthread_cond_broadcast(&pool->cv_work);
+        }
+    }
+    pthread_mutex_unlock(&pool->mu);
+    wa->local_q_len = 0;
 }
 
 static void *search_worker(void *arg) {
     WorkerArg *wa = (WorkerArg *)arg;
-    SearchCtx *ctx = wa->ctx;
+    SearchPool *pool = wa->pool;
+    uint64_t my_gen = 0;
 
     for (;;) {
-        QueueItem qi;
-        pthread_mutex_lock(&ctx->mu);
-        while (!ctx->stop && ctx->q_head == ctx->q_tail) {
-            if (ctx->active_workers == 0) {
-                ctx->stop = true;
-                pthread_cond_broadcast(&ctx->cv);
-                pthread_mutex_unlock(&ctx->mu);
-                return NULL;
-            }
-            pthread_cond_wait(&ctx->cv, &ctx->mu);
+        pthread_mutex_lock(&pool->mu);
+        while (!pool->shutdown && pool->generation == my_gen) {
+            pthread_cond_wait(&pool->cv_work, &pool->mu);
         }
-        if (ctx->stop) {
-            pthread_mutex_unlock(&ctx->mu);
+        if (pool->shutdown) {
+            pthread_mutex_unlock(&pool->mu);
             return NULL;
         }
-        qi = ctx->q[ctx->q_head++];
-        ctx->active_workers++;
-        pthread_mutex_unlock(&ctx->mu);
+        my_gen = pool->generation;
+        pthread_mutex_unlock(&pool->mu);
 
-        DIR *dp = opendir(qi.dir_path);
-        if (dp) {
-            int local_scanned = 0;
-            int local_hits = 0;
-            struct dirent *de;
+        for (;;) {
+            QueueItem qi;
+            pthread_mutex_lock(&pool->mu);
+            while (!pool->stop && pool->q_head == pool->q_tail) {
+                if (pool->active_workers == 0) {
+                    pool->stop = true;
+                    pthread_cond_broadcast(&pool->cv_work);
+                    break;
+                }
+                pthread_cond_wait(&pool->cv_work, &pool->mu);
+            }
+            if (pool->stop) {
+                pool->workers_done++;
+                if (pool->workers_done == pool->nworkers) {
+                    pthread_cond_signal(&pool->cv_done);
+                }
+                pthread_mutex_unlock(&pool->mu);
+                break;
+            }
+            qi = pool->q[pool->q_head++];
+            if (pool->q_head == pool->q_tail) {
+                pool->q_head = 0;
+                pool->q_tail = 0;
+            }
+            pool->active_workers++;
+            pthread_mutex_unlock(&pool->mu);
 
-            while ((de = readdir(dp)) != NULL) {
-                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-                    continue;
+            DIR *dp = opendir(qi.dir_path);
+            if (dp) {
+                int local_scanned = 0;
+                int local_hits = 0;
+                bool has_prefix = (qi.rel_len > 0);
+                struct dirent *de;
 
-                local_scanned++;
-                if ((local_scanned & 63) == 0) {
-                    pthread_mutex_lock(&ctx->mu);
-                    ctx->scanned += local_scanned;
-                    ctx->hits_total += local_hits;
-                    bool abort_now = (ctx->stop || ctx->scanned >= MAX_SCAN_NODES ||
-                                      ctx->hits_total >= MAX_SEARCH_HITS);
-                    if (abort_now) {
-                        ctx->stop = true;
-                        pthread_cond_broadcast(&ctx->cv);
+                while ((de = readdir(dp)) != NULL) {
+                    const char *dname = de->d_name;
+                    if (is_dot_entry(dname)) continue;
+
+                    local_scanned++;
+                    if ((local_scanned & 63) == 0) {
+                        pthread_mutex_lock(&pool->mu);
+                        pool->scanned += local_scanned;
+                        pool->hits_total += local_hits;
+                        bool abort_now = (pool->stop || pool->scanned >= MAX_SCAN_NODES ||
+                                          pool->hits_total >= MAX_SEARCH_HITS);
+                        if (abort_now) {
+                            pool->stop = true;
+                            pthread_cond_broadcast(&pool->cv_work);
+                        }
+                        pthread_mutex_unlock(&pool->mu);
+                        local_scanned = 0;
+                        local_hits = 0;
+                        if (abort_now) break;
                     }
-                    pthread_mutex_unlock(&ctx->mu);
-                    local_scanned = 0;
-                    local_hits = 0;
-                    if (abort_now) break;
-                }
 
-                char full[PATH_MAX];
-                join_path(full, sizeof(full), qi.dir_path, de->d_name);
+                    size_t nlen = strlen(dname);
+                    char full[PATH_MAX];
+                    size_t flen = 0;
+                    bool full_ready = false;
 
-                char rel[PATH_MAX];
-                if (qi.rel_prefix[0] == '\0') {
-                    snprintf(rel, sizeof(rel), "%s", de->d_name);
-                } else {
-                    join_path(rel, sizeof(rel), qi.rel_prefix, de->d_name);
-                }
-
-                bool is_dir = false;
-                bool is_symlink = false;
-                bool is_dir_target = false;
-                bool type_known = false;
+                    bool is_dir = false;
+                    bool is_symlink = false;
+                    bool is_dir_target = false;
+                    bool type_known = false;
 
 #if defined(DT_DIR) && defined(DT_REG) && defined(DT_LNK)
-                if (de->d_type == DT_DIR) {
-                    is_dir = true;
-                    is_dir_target = true;
-                    type_known = true;
-                } else if (de->d_type == DT_REG) {
-                    type_known = true;
-                } else if (de->d_type == DT_LNK) {
-                    is_symlink = true;
-                    type_known = true;
-                }
+                    if (de->d_type == DT_DIR) {
+                        is_dir = true;
+                        is_dir_target = true;
+                        type_known = true;
+                    } else if (de->d_type == DT_REG) {
+                        type_known = true;
+                    } else if (de->d_type == DT_LNK) {
+                        is_symlink = true;
+                        type_known = true;
+                    }
 #endif
-                if (!type_known) {
-                    struct stat lst;
-                    if (lstat(full, &lst) != 0) continue;
-                    is_dir = S_ISDIR(lst.st_mode);
-                    is_symlink = S_ISLNK(lst.st_mode);
-                    is_dir_target = is_dir;
-                }
+                    if (!type_known) {
+                        flen = join_path_n(full, sizeof(full), qi.dir_path, qi.dir_len, dname, nlen);
+                        full_ready = true;
+                        struct stat lst;
+                        if (lstat(full, &lst) != 0) continue;
+                        is_dir = S_ISDIR(lst.st_mode);
+                        is_symlink = S_ISLNK(lst.st_mode);
+                        is_dir_target = is_dir;
+                    }
 
-                int sc = fuzzy_score_entry(rel, de->d_name, ctx->query);
-                if (sc > 0) {
-                    char target_buf[PATH_MAX];
-                    const char *link_target = NULL;
-                    if (is_symlink) {
-                        ssize_t r = readlink(full, target_buf, sizeof(target_buf) - 1);
-                        if (r > 0) {
-                            target_buf[r] = '\0';
-                            link_target = target_buf;
+                    char rel_buf[PATH_MAX];
+                    const char *rel = dname;
+                    size_t rlen = nlen;
+                    size_t name_off = 0;
+                    if (has_prefix) {
+                        rlen = join_path_n(rel_buf, sizeof(rel_buf), qi.rel_prefix, qi.rel_len, dname, nlen);
+                        rel = rel_buf;
+                        name_off = (rlen >= nlen) ? (rlen - nlen) : 0;
+                    }
+
+                    int sc = fuzzy_score_entry_compiled(rel, rlen,
+                                                        has_prefix ? (rel + name_off) : dname,
+                                                        nlen, &pool->cq);
+                    bool need_subdir = (is_dir && !is_symlink && qi.depth < MAX_DEPTH_SEARCH);
+
+                    if (sc > 0 || need_subdir) {
+                        if (!full_ready) {
+                            flen = join_path_n(full, sizeof(full), qi.dir_path, qi.dir_len, dname, nlen);
                         }
-                        struct stat tst;
-                        if (stat(full, &tst) == 0 && S_ISDIR(tst.st_mode)) {
-                            is_dir_target = true;
+                        if (sc > 0) {
+                            char target_buf[PATH_MAX];
+                            const char *link_target = NULL;
+                            size_t link_len = 0;
+                            if (is_symlink) {
+                                ssize_t r = readlink(full, target_buf, sizeof(target_buf) - 1);
+                                if (r > 0) {
+                                    target_buf[r] = '\0';
+                                    link_target = target_buf;
+                                    link_len = (size_t)r;
+                                }
+                                struct stat tst;
+                                if (stat(full, &tst) == 0 && S_ISDIR(tst.st_mode)) {
+                                    is_dir_target = true;
+                                }
+                            }
+                            uint8_t flags = 0;
+                            if (is_dir) flags |= RF_DIR;
+                            if (is_dir_target) flags |= RF_DIR_TARGET;
+                            if (is_symlink) flags |= RF_SYMLINK;
+                            worker_push_hit(wa, rel, rlen, name_off, full, flen,
+                                            link_target, link_len, flags, sc);
+                            local_hits++;
+                        }
+                        if (need_subdir) {
+                            worker_push_local_dir(wa, full, flen, rel, rlen, qi.depth + 1);
+                            if (wa->local_q_len >= LOCAL_Q_FLUSH) {
+                                pool_flush_local_q(pool, wa);
+                            }
                         }
                     }
-                    uint8_t flags = 0;
-                    if (is_dir) flags |= RF_DIR;
-                    if (is_dir_target) flags |= RF_DIR_TARGET;
-                    if (is_symlink) flags |= RF_SYMLINK;
-                    worker_push_hit(wa, rel, de->d_name, full, link_target, flags, sc);
-                    local_hits++;
+                }
+                closedir(dp);
+
+                if (wa->local_q_len > 0) {
+                    pool_flush_local_q(pool, wa);
                 }
 
-                if (is_dir && !is_symlink && qi.depth < MAX_DEPTH_SEARCH) {
-                    pthread_mutex_lock(&ctx->mu);
-                    if (!ctx->stop && ctx->scanned < MAX_SCAN_NODES &&
-                        ctx->hits_total < MAX_SEARCH_HITS) {
-                        ctx_push_dir(ctx, full, rel, qi.depth + 1);
+                if (local_scanned > 0 || local_hits > 0) {
+                    pthread_mutex_lock(&pool->mu);
+                    pool->scanned += local_scanned;
+                    pool->hits_total += local_hits;
+                    if (pool->scanned >= MAX_SCAN_NODES || pool->hits_total >= MAX_SEARCH_HITS) {
+                        pool->stop = true;
+                        pthread_cond_broadcast(&pool->cv_work);
                     }
-                    pthread_mutex_unlock(&ctx->mu);
+                    pthread_mutex_unlock(&pool->mu);
                 }
             }
-            closedir(dp);
 
-            if (local_scanned > 0 || local_hits > 0) {
-                pthread_mutex_lock(&ctx->mu);
-                ctx->scanned += local_scanned;
-                ctx->hits_total += local_hits;
-                if (ctx->scanned >= MAX_SCAN_NODES || ctx->hits_total >= MAX_SEARCH_HITS) {
-                    ctx->stop = true;
-                    pthread_cond_broadcast(&ctx->cv);
-                }
-                pthread_mutex_unlock(&ctx->mu);
+            pthread_mutex_lock(&pool->mu);
+            pool->active_workers--;
+            if (pool->q_head == pool->q_tail && pool->active_workers == 0) {
+                pool->stop = true;
+                pthread_cond_broadcast(&pool->cv_work);
             }
+            pthread_mutex_unlock(&pool->mu);
         }
-
-        free(qi.dir_path);
-        free(qi.rel_prefix);
-
-        pthread_mutex_lock(&ctx->mu);
-        ctx->active_workers--;
-        if (ctx->q_head == ctx->q_tail && ctx->active_workers == 0) {
-            ctx->stop = true;
-            pthread_cond_broadcast(&ctx->cv);
-        }
-        pthread_mutex_unlock(&ctx->mu);
     }
 }
 
-typedef struct SNode {
-    const char    *name;
-    const char    *path;
-    const char    *link_target;
-    struct SNode **children;
-    size_t         child_len;
-    size_t         child_cap;
-    int            self_score;
-    int            best_score;
-    uint8_t        flags;
-} SNode;
-
-static SNode *snode_new(Arena *a, const char *name, const char *path,
-                        const char *link_target, uint8_t flags) {
-    SNode *n = arena_alloc(a, sizeof(SNode), _Alignof(SNode));
-    memset(n, 0, sizeof(*n));
-    n->name = arena_strdup(a, name);
-    n->path = arena_strdup(a, path);
-    n->link_target = link_target ? arena_strdup(a, link_target) : NULL;
-    n->flags = flags;
-    return n;
+static uint32_t hash_parent_name(const SNode *parent, const char *name, size_t nlen) {
+    uint64_t h = (uint64_t)(uintptr_t)parent;
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    uint32_t fnv = (uint32_t)(h ^ (h >> 32));
+    for (size_t i = 0; i < nlen; i++) {
+        fnv ^= (unsigned char)name[i];
+        fnv *= 16777619u;
+    }
+    return fnv ? fnv : 1u;
 }
 
-static SNode *snode_find_child(SNode *parent, const char *name) {
-    for (size_t i = 0; i < parent->child_len; i++) {
-        if (strcmp(parent->children[i]->name, name) == 0)
-            return parent->children[i];
+static void snodemap_reset(SNodeMap *m) {
+    if (m->cap > 0) {
+        memset(m->slots, 0, m->cap * sizeof(HashSlot));
+    }
+    m->len = 0;
+}
+
+static void snodemap_grow(SNodeMap *m) {
+    size_t ncap = m->cap ? m->cap * 2 : 512;
+    HashSlot *nslots = calloc(ncap, sizeof(HashSlot));
+    if (!nslots) {
+        perror("calloc");
+        exit(1);
+    }
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].node) {
+            size_t idx = m->slots[i].hash & mask;
+            while (nslots[idx].node) idx = (idx + 1) & mask;
+            nslots[idx] = m->slots[i];
+        }
+    }
+    free(m->slots);
+    m->slots = nslots;
+    m->cap = ncap;
+}
+
+static SNode *snodemap_find(const SNodeMap *m, const SNode *parent,
+                            const char *name, size_t nlen, uint32_t hash) {
+    if (m->cap == 0) return NULL;
+    size_t mask = m->cap - 1;
+    size_t idx = hash & mask;
+    while (m->slots[idx].node) {
+        if (m->slots[idx].hash == hash && m->slots[idx].parent == parent) {
+            const SNode *n = m->slots[idx].node;
+            if (n->name_len == nlen && memcmp(n->name, name, nlen) == 0) {
+                return m->slots[idx].node;
+            }
+        }
+        idx = (idx + 1) & mask;
     }
     return NULL;
 }
 
-static SNode *snode_add_child(SNode *parent, SNode *child) {
-    if (parent->child_len == parent->child_cap) {
-        parent->child_cap = parent->child_cap ? parent->child_cap * 2 : 8;
-        parent->children = xrealloc(parent->children, parent->child_cap * sizeof(SNode *));
+static void snodemap_insert(SNodeMap *m, const SNode *parent, SNode *node, uint32_t hash) {
+    if ((m->len + 1) * 4 >= m->cap * 3) {
+        snodemap_grow(m);
     }
-    parent->children[parent->child_len++] = child;
-    return child;
+    size_t mask = m->cap - 1;
+    size_t idx = hash & mask;
+    while (m->slots[idx].node) idx = (idx + 1) & mask;
+    m->slots[idx].parent = parent;
+    m->slots[idx].node = node;
+    m->slots[idx].hash = hash;
+    m->len++;
 }
 
-static void snode_free_child_arrays(SNode *n) {
-    for (size_t i = 0; i < n->child_len; i++) {
-        snode_free_child_arrays(n->children[i]);
-    }
-    free(n->children);
+static SNode *snode_new(Arena *a, const char *name, uint32_t name_len,
+                        const char *path, const char *link_target, uint8_t flags) {
+    SNode *n = arena_alloc(a, sizeof(SNode), _Alignof(SNode));
+    n->name = name;
+    n->path = path;
+    n->link_target = link_target;
+    n->first_child = NULL;
+    n->next_sibling = NULL;
+    n->sorted_children = NULL;
+    n->name_len = name_len;
+    n->child_len = 0;
+    n->self_score = 0;
+    n->best_score = 0;
+    n->flags = flags;
+    return n;
 }
 
 static int cmp_snode(const void *a, const void *b) {
@@ -927,45 +1391,72 @@ static int cmp_snode(const void *a, const void *b) {
     return cmp_utf8_ci(na->name, nb->name);
 }
 
-static void snode_sort_rec(SNode *n) {
-    for (size_t i = 0; i < n->child_len; i++) {
-        snode_sort_rec(n->children[i]);
-        if (n->children[i]->best_score > n->best_score)
-            n->best_score = n->children[i]->best_score;
+static void snode_sort_rec(Arena *a, SNode *n) {
+    if (n->child_len == 0) {
+        if (n->self_score > n->best_score) n->best_score = n->self_score;
+        return;
     }
-    if (n->self_score > n->best_score)
-        n->best_score = n->self_score;
-    if (n->child_len > 1)
-        qsort(n->children, n->child_len, sizeof(SNode *), cmp_snode);
+    SNode **arr = arena_alloc(a, (size_t)n->child_len * sizeof(SNode *), _Alignof(SNode *));
+    uint32_t idx = 0;
+    for (SNode *c = n->first_child; c; c = c->next_sibling) {
+        snode_sort_rec(a, c);
+        if (c->best_score > n->best_score) n->best_score = c->best_score;
+        arr[idx++] = c;
+    }
+    if (n->self_score > n->best_score) n->best_score = n->self_score;
+    if (n->child_len > 1) {
+        qsort(arr, n->child_len, sizeof(SNode *), cmp_snode);
+    }
+    n->sorted_children = arr;
 }
 
-static void insert_search_hit(Arena *a, SNode *tree_root, const char *root_path,
+static void insert_search_hit(Arena *a, SNodeMap *map, SNode *tree_root,
+                              const char *root_path, size_t root_len,
                               const SearchHit *h) {
     SNode *cur = tree_root;
-    char rel_copy[PATH_MAX];
-    snprintf(rel_copy, sizeof(rel_copy), "%s", h->rel);
-
     char acc_path[PATH_MAX];
-    snprintf(acc_path, sizeof(acc_path), "%s", root_path);
+    size_t acc_len = root_len;
+    if (acc_len >= sizeof(acc_path)) acc_len = sizeof(acc_path) - 1;
+    memcpy(acc_path, root_path, acc_len);
+    acc_path[acc_len] = '\0';
 
-    char *p = rel_copy;
-    while (*p) {
-        char *slash = strchr(p, '/');
+    const char *p = h->rel;
+    const char *end = h->rel + h->rel_len;
+    while (p < end) {
+        const char *slash = memchr(p, '/', (size_t)(end - p));
         bool is_leaf = (slash == NULL);
-        if (slash) *slash = '\0';
+        size_t seg_len = is_leaf ? (size_t)(end - p) : (size_t)(slash - p);
 
-        char next_path[PATH_MAX];
-        join_path(next_path, sizeof(next_path), acc_path, p);
-        snprintf(acc_path, sizeof(acc_path), "%s", next_path);
+        if (acc_len == 1 && acc_path[0] == '/') {
+            size_t copy = seg_len < sizeof(acc_path) - 2 ? seg_len : sizeof(acc_path) - 2;
+            memcpy(acc_path + 1, p, copy);
+            acc_len = 1 + copy;
+            acc_path[acc_len] = '\0';
+        } else {
+            if (acc_len < sizeof(acc_path) - 1) acc_path[acc_len++] = '/';
+            size_t rem = sizeof(acc_path) - 1 - acc_len;
+            size_t copy = seg_len < rem ? seg_len : rem;
+            memcpy(acc_path + acc_len, p, copy);
+            acc_len += copy;
+            acc_path[acc_len] = '\0';
+        }
 
-        SNode *child = snode_find_child(cur, p);
+        uint32_t hash = hash_parent_name(cur, p, seg_len);
+        SNode *child = snodemap_find(map, cur, p, seg_len, hash);
         if (!child) {
             if (is_leaf) {
-                child = snode_new(a, h->name, h->path, h->link_target, h->flags);
+                child = snode_new(a, h->rel + h->name_off, (uint32_t)seg_len,
+                                  h->path, h->link_target, h->flags);
             } else {
-                child = snode_new(a, p, acc_path, NULL, RF_DIR | RF_DIR_TARGET);
+                const char *dname = arena_strdup_n(a, p, seg_len);
+                const char *dpath = arena_strdup_n(a, acc_path, acc_len);
+                child = snode_new(a, dname, (uint32_t)seg_len,
+                                  dpath, NULL, RF_DIR | RF_DIR_TARGET);
             }
-            snode_add_child(cur, child);
+            child->next_sibling = cur->first_child;
+            cur->first_child = child;
+            cur->child_len++;
+            snodemap_insert(map, cur, child, hash);
         }
 
         if (is_leaf) {
@@ -979,15 +1470,15 @@ static void insert_search_hit(Arena *a, SNode *tree_root, const char *root_path,
 }
 
 static void flatten_snode(App *app, const SNode *node, int depth, uint64_t mask) {
-    for (size_t i = 0; i < node->child_len; i++) {
-        const SNode *c = node->children[i];
+    for (uint32_t i = 0; i < node->child_len; i++) {
+        const SNode *c = node->sorted_children[i];
         bool is_last = (i == node->child_len - 1);
 
         Row *r = row_list_push(&app->rows);
-        r->name = arena_strdup(&app->row_arena, c->name);
+        r->name = arena_strdup_n(&app->row_arena, c->name, c->name_len);
         r->path = arena_strdup(&app->row_arena, c->path);
         r->link_target = c->link_target ? arena_strdup(&app->row_arena, c->link_target) : NULL;
-        r->depth = depth;
+        r->depth = (int16_t)depth;
         r->branch_mask = mask;
         r->score = c->self_score;
         r->flags = c->flags | (is_last ? RF_LAST : 0);
@@ -1012,63 +1503,118 @@ static int detect_worker_count(void) {
     return (int)n;
 }
 
+static void pool_init(SearchPool *pool) {
+    if (pool->initialized) return;
+    int nw = detect_worker_count();
+    pool->nworkers = nw;
+    pool->threads = xmalloc((size_t)nw * sizeof(pthread_t));
+    pool->args = calloc((size_t)nw, sizeof(WorkerArg));
+    if (!pool->args) {
+        perror("calloc");
+        exit(1);
+    }
+    pool->q_cap = 256;
+    pool->q = xmalloc(pool->q_cap * sizeof(QueueItem));
+    pthread_mutex_init(&pool->mu, NULL);
+    pthread_cond_init(&pool->cv_work, NULL);
+    pthread_cond_init(&pool->cv_done, NULL);
+    pool->shutdown = false;
+    pool->generation = 0;
+
+    int created = 0;
+    for (int i = 0; i < nw; i++) {
+        pool->args[i].pool = pool;
+        if (pthread_create(&pool->threads[i], NULL, search_worker, &pool->args[i]) == 0) {
+            created++;
+        }
+    }
+    pool->nworkers = created;
+    pool->initialized = true;
+}
+
+static void pool_destroy(SearchPool *pool) {
+    if (!pool->initialized) return;
+    pthread_mutex_lock(&pool->mu);
+    pool->shutdown = true;
+    pool->stop = true;
+    pthread_cond_broadcast(&pool->cv_work);
+    pthread_mutex_unlock(&pool->mu);
+
+    for (int i = 0; i < pool->nworkers; i++) {
+        pthread_join(pool->threads[i], NULL);
+    }
+    for (int i = 0; i < pool->nworkers; i++) {
+        free(pool->args[i].hits);
+        free(pool->args[i].local_q);
+        arena_free(&pool->args[i].arena);
+    }
+    free(pool->args);
+    free(pool->threads);
+    free(pool->q);
+    free(pool->node_map.slots);
+    arena_free(&pool->tree_arena);
+    pthread_cond_destroy(&pool->cv_done);
+    pthread_cond_destroy(&pool->cv_work);
+    pthread_mutex_destroy(&pool->mu);
+    memset(pool, 0, sizeof(*pool));
+}
+
 static void split_input(const char *input, char *query_out, size_t query_sz,
                         const char **cmd_out, size_t *sep_pos_out);
 static void rebuild_rows(App *app);
 
-static void build_search_mt(App *app) {
-    int nworkers = detect_worker_count();
+static void build_search_mt(App *app, const char *qonly) {
+    SearchPool *pool = &app->pool;
+    if (!pool->initialized) pool_init(pool);
+    if (pool->nworkers <= 0) return;
 
-    SearchCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    char qonly[MAX_SEARCH];
-    split_input(app->search, qonly, sizeof(qonly), NULL, NULL);
-    ctx.query = qonly;
-    pthread_mutex_init(&ctx.mu, NULL);
-    pthread_cond_init(&ctx.cv, NULL);
-    ctx_push_dir(&ctx, app->root, "", 0);
+    for (int i = 0; i < pool->nworkers; i++) {
+        pool->args[i].hits_len = 0;
+        pool->args[i].local_q_len = 0;
+        arena_reset(&pool->args[i].arena);
+    }
 
-    WorkerArg *args = xmalloc((size_t)nworkers * sizeof(WorkerArg));
-    pthread_t *threads = xmalloc((size_t)nworkers * sizeof(pthread_t));
-    memset(args, 0, (size_t)nworkers * sizeof(WorkerArg));
+    size_t root_len = strlen(app->root);
 
-    for (int i = 0; i < nworkers; i++) {
-        args[i].ctx = &ctx;
-        if (pthread_create(&threads[i], NULL, search_worker, &args[i]) != 0) {
-            search_worker(&args[i]);
-            threads[i] = (pthread_t)0;
+    pthread_mutex_lock(&pool->mu);
+    compile_query(&pool->cq, qonly);
+    pool->q_head = 0;
+    pool->q_tail = 1;
+    pool->q[0].dir_path = app->root;
+    pool->q[0].rel_prefix = "";
+    pool->q[0].dir_len = (uint16_t)root_len;
+    pool->q[0].rel_len = 0;
+    pool->q[0].depth = 0;
+    pool->active_workers = 0;
+    pool->workers_done = 0;
+    pool->scanned = 0;
+    pool->hits_total = 0;
+    pool->stop = false;
+    pool->generation++;
+    pthread_cond_broadcast(&pool->cv_work);
+
+    while (pool->workers_done < pool->nworkers) {
+        pthread_cond_wait(&pool->cv_done, &pool->mu);
+    }
+    pthread_mutex_unlock(&pool->mu);
+
+    arena_reset(&pool->tree_arena);
+    snodemap_reset(&pool->node_map);
+    SNode *tree_root = snode_new(&pool->tree_arena, app->root, (uint32_t)root_len,
+                                 app->root, NULL, RF_DIR | RF_DIR_TARGET);
+
+    for (int i = 0; i < pool->nworkers; i++) {
+        WorkerArg *wa = &pool->args[i];
+        for (size_t j = 0; j < wa->hits_len; j++) {
+            insert_search_hit(&pool->tree_arena, &pool->node_map,
+                              tree_root, app->root, root_len, &wa->hits[j]);
         }
     }
-    for (int i = 0; i < nworkers; i++) {
-        if (threads[i]) pthread_join(threads[i], NULL);
-    }
-
-    for (size_t i = ctx.q_head; i < ctx.q_tail; i++) {
-        free(ctx.q[i].dir_path);
-        free(ctx.q[i].rel_prefix);
-    }
-    free(ctx.q);
-    pthread_cond_destroy(&ctx.cv);
-    pthread_mutex_destroy(&ctx.mu);
-    free(threads);
-
-    Arena tree_arena = {0};
-    SNode *tree_root = snode_new(&tree_arena, app->root, app->root, NULL, RF_DIR | RF_DIR_TARGET);
-    for (int i = 0; i < nworkers; i++) {
-        for (size_t j = 0; j < args[i].hits_len; j++) {
-            insert_search_hit(&tree_arena, tree_root, app->root, &args[i].hits[j]);
-        }
-        free(args[i].hits);
-        arena_free(&args[i].arena);
-    }
-    free(args);
 
     if (tree_root->child_len > 0) {
-        snode_sort_rec(tree_root);
+        snode_sort_rec(&pool->tree_arena, tree_root);
         flatten_snode(app, tree_root, 0, 0);
     }
-    snode_free_child_arrays(tree_root);
-    arena_free(&tree_arena);
 }
 
 static void split_input(const char *input, char *query_out, size_t query_sz,
@@ -1081,9 +1627,12 @@ static void split_input(const char *input, char *query_out, size_t query_sz,
         }
     }
     if (!sep) {
-        snprintf(query_out, query_sz, "%s", input);
+        size_t len = strlen(input);
+        if (len >= query_sz) len = query_sz - 1;
+        memcpy(query_out, input, len);
+        query_out[len] = '\0';
         if (cmd_out) *cmd_out = NULL;
-        if (sep_pos_out) *sep_pos_out = strlen(input);
+        if (sep_pos_out) *sep_pos_out = len;
         return;
     }
     size_t qlen = (size_t)(sep - input);
@@ -1251,7 +1800,7 @@ static void rebuild_rows(App *app) {
     if (qonly[0] == '\0') {
         build_browse_dir(app, app->root, 0, 0, 0);
     } else {
-        build_search_mt(app);
+        build_search_mt(app, qonly);
     }
 
     if (app->selected >= (int)app->rows.len)
@@ -1503,8 +2052,6 @@ static void render_output_popup(App *app, StrBuf *sb) {
     free(lens);
 }
 
-
-
 static void render(App *app) {
     int list_height = app->term_rows - 1;
     if (list_height < 1) list_height = 1;
@@ -1614,7 +2161,7 @@ static void render(App *app) {
         return;
     }
 
-    size_t col = utf8_strlen(app->search) + 1;
+    size_t col = utf8_strlen_n(app->search, app->search_len) + 1;
     if ((int)col > app->term_cols) col = (size_t)app->term_cols;
     char cur_pos[48];
     int pn = snprintf(cur_pos, sizeof(cur_pos), "\x1b[%d;%zuH\x1b[?25h", app->term_rows, col);
@@ -1939,6 +2486,7 @@ static void handle_key(App *app, unsigned char c) {
 }
 
 static void app_cleanup(App *app) {
+    pool_destroy(&app->pool);
     for (size_t i = 0; i < app->hist_len; i++) {
         free(app->hist[i]);
     }
