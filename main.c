@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -18,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #define C_RESET    "\x1b[0m"
@@ -35,14 +37,13 @@
 
 #define MAX_SEARCH       256
 #define MAX_TOKENS       32
-#define MAX_DEPTH_SEARCH 8
-#define MAX_SCAN_NODES   80000
-#define MAX_SEARCH_HITS  1500
+#define DISPLAY_HITS_CAP 5000
 #define MAX_DEPTH_BITS   64
 #define PEEK_ITEMS       3
 #define ARENA_BLOCK_SIZE (64u * 1024u)
 #define MAX_WORKERS      8
-#define LOCAL_Q_FLUSH    16
+#define LOCAL_Q_FLUSH    32
+#define LOCAL_HITS_FLUSH 32
 
 static const unsigned char g_ascii_lower[256] = {
     0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
@@ -281,9 +282,13 @@ struct SearchPool;
 typedef struct {
     struct SearchPool *pool;
     Arena              arena;
+    pthread_mutex_t    hits_mu;
     SearchHit         *hits;
     size_t             hits_len;
     size_t             hits_cap;
+    SearchHit         *local_hits;
+    size_t             local_hits_len;
+    size_t             local_hits_cap;
     QueueItem         *local_q;
     size_t             local_q_len;
     size_t             local_q_cap;
@@ -300,9 +305,11 @@ typedef struct SearchPool {
     size_t           q_cap;
     int              active_workers;
     int              workers_done;
-    int              scanned;
-    int              hits_total;
+    uint64_t         scanned;
+    uint64_t         hits_total;
+    int              stop_flag;
     bool             stop;
+    bool             running;
     bool             shutdown;
     uint64_t         generation;
     CompiledQuery    cq;
@@ -324,6 +331,16 @@ typedef struct {
     RowList        rows;
     StrBuf         render_buf;
     SearchPool     pool;
+    SearchHit     *snap_hits;
+    size_t         snap_cap;
+    char           active_query[MAX_SEARCH];
+    char           selected_path[PATH_MAX];
+    bool           search_active;
+    bool           user_moved_sel;
+    uint64_t       last_seen_hits;
+    uint64_t       last_seen_scanned;
+    uint64_t       last_refresh_ms;
+    uint64_t       total_hits_shown;
     int            selected;
     int            scroll;
     int            term_rows;
@@ -1052,15 +1069,39 @@ static void build_browse_dir(App *app, const char *dir_path, int depth,
     arena_free(&tmp);
 }
 
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000u);
+}
+
+static void worker_flush_hits(WorkerArg *wa) {
+    if (wa->local_hits_len == 0) return;
+    pthread_mutex_lock(&wa->hits_mu);
+    size_t need = wa->hits_len + wa->local_hits_len;
+    if (need > wa->hits_cap) {
+        size_t ncap = wa->hits_cap ? wa->hits_cap * 2 : 128;
+        while (ncap < need) ncap *= 2;
+        wa->hits = xrealloc(wa->hits, ncap * sizeof(SearchHit));
+        wa->hits_cap = ncap;
+    }
+    memcpy(wa->hits + wa->hits_len, wa->local_hits,
+           wa->local_hits_len * sizeof(SearchHit));
+    wa->hits_len += wa->local_hits_len;
+    pthread_mutex_unlock(&wa->hits_mu);
+    __atomic_fetch_add(&wa->pool->hits_total, (uint64_t)wa->local_hits_len, __ATOMIC_RELAXED);
+    wa->local_hits_len = 0;
+}
+
 static void worker_push_hit(WorkerArg *wa, const char *rel, size_t rel_len,
                             size_t name_off, const char *path, size_t path_len,
                             const char *link_target, size_t link_len,
                             uint8_t flags, int score) {
-    if (wa->hits_len == wa->hits_cap) {
-        wa->hits_cap = wa->hits_cap ? wa->hits_cap * 2 : 64;
-        wa->hits = xrealloc(wa->hits, wa->hits_cap * sizeof(SearchHit));
+    if (wa->local_hits_len == wa->local_hits_cap) {
+        wa->local_hits_cap = wa->local_hits_cap ? wa->local_hits_cap * 2 : LOCAL_HITS_FLUSH;
+        wa->local_hits = xrealloc(wa->local_hits, wa->local_hits_cap * sizeof(SearchHit));
     }
-    SearchHit *h = &wa->hits[wa->hits_len++];
+    SearchHit *h = &wa->local_hits[wa->local_hits_len++];
     h->rel = arena_strdup_n(&wa->arena, rel, rel_len);
     h->path = arena_strdup_n(&wa->arena, path, path_len);
     h->link_target = link_target ? arena_strdup_n(&wa->arena, link_target, link_len) : NULL;
@@ -1069,6 +1110,9 @@ static void worker_push_hit(WorkerArg *wa, const char *rel, size_t rel_len,
     h->path_len = (uint16_t)path_len;
     h->flags = flags;
     h->score = score;
+    if (wa->local_hits_len >= LOCAL_HITS_FLUSH) {
+        worker_flush_hits(wa);
+    }
 }
 
 static void worker_push_local_dir(WorkerArg *wa, const char *full, size_t flen,
@@ -1088,11 +1132,15 @@ static void worker_push_local_dir(WorkerArg *wa, const char *full, size_t flen,
 static void pool_flush_local_q(SearchPool *pool, WorkerArg *wa) {
     if (wa->local_q_len == 0) return;
     pthread_mutex_lock(&pool->mu);
-    if (!pool->stop && pool->scanned < MAX_SCAN_NODES &&
-        pool->hits_total < MAX_SEARCH_HITS) {
+    if (!pool->stop) {
         if (pool->q_head == pool->q_tail) {
             pool->q_head = 0;
             pool->q_tail = 0;
+        } else if (pool->q_head > 1024 && pool->q_head >= pool->q_tail / 2) {
+            size_t rem = pool->q_tail - pool->q_head;
+            memmove(pool->q, pool->q + pool->q_head, rem * sizeof(QueueItem));
+            pool->q_head = 0;
+            pool->q_tail = rem;
         }
         size_t need = pool->q_tail + wa->local_q_len;
         if (need > pool->q_cap) {
@@ -1136,6 +1184,7 @@ static void *search_worker(void *arg) {
             while (!pool->stop && pool->q_head == pool->q_tail) {
                 if (pool->active_workers == 0) {
                     pool->stop = true;
+                    __atomic_store_n(&pool->stop_flag, 1, __ATOMIC_RELAXED);
                     pthread_cond_broadcast(&pool->cv_work);
                     break;
                 }
@@ -1144,6 +1193,7 @@ static void *search_worker(void *arg) {
             if (pool->stop) {
                 pool->workers_done++;
                 if (pool->workers_done == pool->nworkers) {
+                    pool->running = false;
                     pthread_cond_signal(&pool->cv_done);
                 }
                 pthread_mutex_unlock(&pool->mu);
@@ -1159,8 +1209,7 @@ static void *search_worker(void *arg) {
 
             DIR *dp = opendir(qi.dir_path);
             if (dp) {
-                int local_scanned = 0;
-                int local_hits = 0;
+                uint64_t local_scanned = 0;
                 bool has_prefix = (qi.rel_len > 0);
                 struct dirent *de;
 
@@ -1169,20 +1218,10 @@ static void *search_worker(void *arg) {
                     if (is_dot_entry(dname)) continue;
 
                     local_scanned++;
-                    if ((local_scanned & 63) == 0) {
-                        pthread_mutex_lock(&pool->mu);
-                        pool->scanned += local_scanned;
-                        pool->hits_total += local_hits;
-                        bool abort_now = (pool->stop || pool->scanned >= MAX_SCAN_NODES ||
-                                          pool->hits_total >= MAX_SEARCH_HITS);
-                        if (abort_now) {
-                            pool->stop = true;
-                            pthread_cond_broadcast(&pool->cv_work);
-                        }
-                        pthread_mutex_unlock(&pool->mu);
+                    if ((local_scanned & 63u) == 0) {
+                        __atomic_fetch_add(&pool->scanned, local_scanned, __ATOMIC_RELAXED);
                         local_scanned = 0;
-                        local_hits = 0;
-                        if (abort_now) break;
+                        if (__atomic_load_n(&pool->stop_flag, __ATOMIC_RELAXED)) break;
                     }
 
                     size_t nlen = strlen(dname);
@@ -1230,7 +1269,7 @@ static void *search_worker(void *arg) {
                     int sc = fuzzy_score_entry_compiled(rel, rlen,
                                                         has_prefix ? (rel + name_off) : dname,
                                                         nlen, &pool->cq);
-                    bool need_subdir = (is_dir && !is_symlink && qi.depth < MAX_DEPTH_SEARCH);
+                    bool need_subdir = (is_dir && !is_symlink);
 
                     if (sc > 0 || need_subdir) {
                         if (!full_ready) {
@@ -1258,7 +1297,6 @@ static void *search_worker(void *arg) {
                             if (is_symlink) flags |= RF_SYMLINK;
                             worker_push_hit(wa, rel, rlen, name_off, full, flen,
                                             link_target, link_len, flags, sc);
-                            local_hits++;
                         }
                         if (need_subdir) {
                             worker_push_local_dir(wa, full, flen, rel, rlen, qi.depth + 1);
@@ -1270,19 +1308,14 @@ static void *search_worker(void *arg) {
                 }
                 closedir(dp);
 
+                if (wa->local_hits_len > 0) {
+                    worker_flush_hits(wa);
+                }
                 if (wa->local_q_len > 0) {
                     pool_flush_local_q(pool, wa);
                 }
-
-                if (local_scanned > 0 || local_hits > 0) {
-                    pthread_mutex_lock(&pool->mu);
-                    pool->scanned += local_scanned;
-                    pool->hits_total += local_hits;
-                    if (pool->scanned >= MAX_SCAN_NODES || pool->hits_total >= MAX_SEARCH_HITS) {
-                        pool->stop = true;
-                        pthread_cond_broadcast(&pool->cv_work);
-                    }
-                    pthread_mutex_unlock(&pool->mu);
+                if (local_scanned > 0) {
+                    __atomic_fetch_add(&pool->scanned, local_scanned, __ATOMIC_RELAXED);
                 }
             }
 
@@ -1290,6 +1323,7 @@ static void *search_worker(void *arg) {
             pool->active_workers--;
             if (pool->q_head == pool->q_tail && pool->active_workers == 0) {
                 pool->stop = true;
+                __atomic_store_n(&pool->stop_flag, 1, __ATOMIC_RELAXED);
                 pthread_cond_broadcast(&pool->cv_work);
             }
             pthread_mutex_unlock(&pool->mu);
@@ -1469,7 +1503,8 @@ static void insert_search_hit(Arena *a, SNodeMap *map, SNode *tree_root,
     }
 }
 
-static void flatten_snode(App *app, const SNode *node, int depth, uint64_t mask) {
+static void flatten_snode(App *app, const SNode *node, int depth, uint64_t mask,
+                          bool check_children) {
     for (uint32_t i = 0; i < node->child_len; i++) {
         const SNode *c = node->sorted_children[i];
         bool is_last = (i == node->child_len - 1);
@@ -1488,8 +1523,8 @@ static void flatten_snode(App *app, const SNode *node, int depth, uint64_t mask)
                 uint64_t next_mask = mask;
                 if (!is_last && depth < MAX_DEPTH_BITS)
                     next_mask |= (UINT64_C(1) << depth);
-                flatten_snode(app, c, depth + 1, next_mask);
-            } else if (dir_has_children(c->path)) {
+                flatten_snode(app, c, depth + 1, next_mask, check_children);
+            } else if (check_children && dir_has_children(c->path)) {
                 r->flags |= RF_HAS_MORE;
             }
         }
@@ -1524,16 +1559,33 @@ static void pool_init(SearchPool *pool) {
     int created = 0;
     for (int i = 0; i < nw; i++) {
         pool->args[i].pool = pool;
+        pthread_mutex_init(&pool->args[i].hits_mu, NULL);
         if (pthread_create(&pool->threads[i], NULL, search_worker, &pool->args[i]) == 0) {
             created++;
+        } else {
+            pthread_mutex_destroy(&pool->args[i].hits_mu);
         }
     }
     pool->nworkers = created;
     pool->initialized = true;
 }
 
+static void pool_cancel_and_wait(SearchPool *pool) {
+    if (!pool->initialized) return;
+    __atomic_store_n(&pool->stop_flag, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&pool->mu);
+    pool->stop = true;
+    pthread_cond_broadcast(&pool->cv_work);
+    while (pool->running && pool->workers_done < pool->nworkers) {
+        pthread_cond_wait(&pool->cv_done, &pool->mu);
+    }
+    pool->running = false;
+    pthread_mutex_unlock(&pool->mu);
+}
+
 static void pool_destroy(SearchPool *pool) {
     if (!pool->initialized) return;
+    __atomic_store_n(&pool->stop_flag, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&pool->mu);
     pool->shutdown = true;
     pool->stop = true;
@@ -1544,7 +1596,9 @@ static void pool_destroy(SearchPool *pool) {
         pthread_join(pool->threads[i], NULL);
     }
     for (int i = 0; i < pool->nworkers; i++) {
+        pthread_mutex_destroy(&pool->args[i].hits_mu);
         free(pool->args[i].hits);
+        free(pool->args[i].local_hits);
         free(pool->args[i].local_q);
         arena_free(&pool->args[i].arena);
     }
@@ -1563,13 +1617,36 @@ static void split_input(const char *input, char *query_out, size_t query_sz,
                         const char **cmd_out, size_t *sep_pos_out);
 static void rebuild_rows(App *app);
 
-static void build_search_mt(App *app, const char *qonly) {
+static int cmp_search_hit_desc(const void *a, const void *b) {
+    const SearchHit *ha = (const SearchHit *)a;
+    const SearchHit *hb = (const SearchHit *)b;
+    if (ha->score != hb->score)
+        return (hb->score > ha->score) ? 1 : -1;
+    if (ha->rel_len != hb->rel_len)
+        return (ha->rel_len < hb->rel_len) ? -1 : 1;
+    return memcmp(ha->rel, hb->rel, ha->rel_len);
+}
+
+static void reset_root_row(App *app) {
+    app->rows.len = 0;
+    arena_reset(&app->row_arena);
+    Row *root = row_list_push(&app->rows);
+    root->name = arena_strdup(&app->row_arena, app->root);
+    root->path = arena_strdup(&app->row_arena, app->root);
+    root->flags = RF_DIR | RF_DIR_TARGET | RF_ROOT;
+    root->depth = -1;
+}
+
+static void start_search_mt(App *app, const char *qonly) {
     SearchPool *pool = &app->pool;
     if (!pool->initialized) pool_init(pool);
     if (pool->nworkers <= 0) return;
 
+    pool_cancel_and_wait(pool);
+
     for (int i = 0; i < pool->nworkers; i++) {
         pool->args[i].hits_len = 0;
+        pool->args[i].local_hits_len = 0;
         pool->args[i].local_q_len = 0;
         arena_reset(&pool->args[i].arena);
     }
@@ -1587,34 +1664,150 @@ static void build_search_mt(App *app, const char *qonly) {
     pool->q[0].depth = 0;
     pool->active_workers = 0;
     pool->workers_done = 0;
-    pool->scanned = 0;
-    pool->hits_total = 0;
+    __atomic_store_n(&pool->scanned, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&pool->hits_total, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&pool->stop_flag, 0, __ATOMIC_RELAXED);
     pool->stop = false;
+    pool->running = true;
     pool->generation++;
     pthread_cond_broadcast(&pool->cv_work);
-
-    while (pool->workers_done < pool->nworkers) {
-        pthread_cond_wait(&pool->cv_done, &pool->mu);
-    }
     pthread_mutex_unlock(&pool->mu);
 
+    snprintf(app->active_query, sizeof(app->active_query), "%s", qonly);
+    app->search_active = true;
+    app->user_moved_sel = false;
+    app->selected_path[0] = '\0';
+    app->last_seen_hits = 0;
+    app->last_seen_scanned = 0;
+    app->total_hits_shown = 0;
+    app->last_refresh_ms = monotonic_ms();
+}
+
+static bool sync_search_results(App *app, bool force) {
+    SearchPool *pool = &app->pool;
+    if (!pool->initialized || !app->search_active) return false;
+
+    pthread_mutex_lock(&pool->mu);
+    bool still_running = pool->running;
+    pthread_mutex_unlock(&pool->mu);
+
+    uint64_t scanned = __atomic_load_n(&pool->scanned, __ATOMIC_RELAXED);
+    uint64_t hits_est = __atomic_load_n(&pool->hits_total, __ATOMIC_RELAXED);
+    uint64_t now = monotonic_ms();
+    uint64_t elapsed = now - app->last_refresh_ms;
+
+    uint64_t min_interval = 50;
+    if (hits_est >= 25000) min_interval = 700;
+    else if (hits_est >= 5000) min_interval = 350;
+    else if (hits_est >= 500) min_interval = 150;
+
+    bool finished = !still_running;
+    bool new_hits = (hits_est != app->last_seen_hits);
+    bool new_scan = (scanned != app->last_seen_scanned);
+
+    if (!force && !finished) {
+        if (elapsed < min_interval) return false;
+        if (!new_hits && !new_scan) return false;
+    }
+
+    app->last_refresh_ms = now;
+    app->last_seen_scanned = scanned;
+
+    if (!force && !finished && !new_hits) {
+        return true; /* only counter updated */
+    }
+
+    size_t total = 0;
+    for (int i = 0; i < pool->nworkers; i++) {
+        WorkerArg *wa = &pool->args[i];
+        pthread_mutex_lock(&wa->hits_mu);
+        total += wa->hits_len;
+        pthread_mutex_unlock(&wa->hits_mu);
+    }
+
+    if (total > app->snap_cap) {
+        size_t ncap = app->snap_cap ? app->snap_cap * 2 : 256;
+        while (ncap < total) ncap *= 2;
+        app->snap_hits = xrealloc(app->snap_hits, ncap * sizeof(SearchHit));
+        app->snap_cap = ncap;
+    }
+
+    size_t copied = 0;
+    for (int i = 0; i < pool->nworkers; i++) {
+        WorkerArg *wa = &pool->args[i];
+        pthread_mutex_lock(&wa->hits_mu);
+        if (wa->hits_len > 0) {
+            size_t room = total > copied ? total - copied : 0;
+            size_t take = wa->hits_len < room ? wa->hits_len : room;
+            if (take > 0) {
+                memcpy(app->snap_hits + copied, wa->hits, take * sizeof(SearchHit));
+                copied += take;
+            }
+        }
+        pthread_mutex_unlock(&wa->hits_mu);
+    }
+
+    app->last_seen_hits = (uint64_t)copied;
+    app->total_hits_shown = (uint64_t)copied;
+
+    size_t use_count = copied;
+    if (use_count > DISPLAY_HITS_CAP) {
+        qsort(app->snap_hits, copied, sizeof(SearchHit), cmp_search_hit_desc);
+        use_count = DISPLAY_HITS_CAP;
+    }
+
+    reset_root_row(app);
+
+    size_t root_len = strlen(app->root);
     arena_reset(&pool->tree_arena);
     snodemap_reset(&pool->node_map);
     SNode *tree_root = snode_new(&pool->tree_arena, app->root, (uint32_t)root_len,
                                  app->root, NULL, RF_DIR | RF_DIR_TARGET);
 
-    for (int i = 0; i < pool->nworkers; i++) {
-        WorkerArg *wa = &pool->args[i];
-        for (size_t j = 0; j < wa->hits_len; j++) {
-            insert_search_hit(&pool->tree_arena, &pool->node_map,
-                              tree_root, app->root, root_len, &wa->hits[j]);
-        }
+    for (size_t j = 0; j < use_count; j++) {
+        insert_search_hit(&pool->tree_arena, &pool->node_map,
+                          tree_root, app->root, root_len, &app->snap_hits[j]);
     }
 
     if (tree_root->child_len > 0) {
         snode_sort_rec(&pool->tree_arena, tree_root);
-        flatten_snode(app, tree_root, 0, 0);
+        flatten_snode(app, tree_root, 0, 0, (copied <= 200));
     }
+
+    if (app->user_moved_sel && app->selected_path[0]) {
+        int found_idx = -1;
+        for (size_t i = 0; i < app->rows.len; i++) {
+            if (strcmp(app->rows.items[i].path, app->selected_path) == 0) {
+                found_idx = (int)i;
+                break;
+            }
+        }
+        if (found_idx >= 0) {
+            app->selected = found_idx;
+        } else if (app->selected >= (int)app->rows.len) {
+            app->selected = (int)app->rows.len - 1;
+        }
+    } else if (app->rows.len > 1) {
+        int best_idx = 0;
+        int best_score = 0;
+        for (size_t i = 1; i < app->rows.len; i++) {
+            if (app->rows.items[i].score > best_score) {
+                best_score = app->rows.items[i].score;
+                best_idx = (int)i;
+            }
+        }
+        if (best_idx > 0) app->selected = best_idx;
+    }
+
+    if (app->selected >= (int)app->rows.len)
+        app->selected = (int)app->rows.len - 1;
+    if (app->selected < 0)
+        app->selected = 0;
+
+    if (finished) {
+        app->search_active = false;
+    }
+    return true;
 }
 
 static void split_input(const char *input, char *query_out, size_t query_sz,
@@ -1786,40 +1979,27 @@ static void run_shell_command(App *app, const char *cmd, const char *target_path
 }
 
 static void rebuild_rows(App *app) {
-    app->rows.len = 0;
-    arena_reset(&app->row_arena);
-
-    Row *root = row_list_push(&app->rows);
-    root->name = arena_strdup(&app->row_arena, app->root);
-    root->path = arena_strdup(&app->row_arena, app->root);
-    root->flags = RF_DIR | RF_DIR_TARGET | RF_ROOT;
-    root->depth = -1;
-
     char qonly[MAX_SEARCH];
     split_input(app->search, qonly, sizeof(qonly), NULL, NULL);
     if (qonly[0] == '\0') {
+        pool_cancel_and_wait(&app->pool);
+        app->search_active = false;
+        app->active_query[0] = '\0';
+        app->user_moved_sel = false;
+        app->selected_path[0] = '\0';
+        app->total_hits_shown = 0;
+        reset_root_row(app);
         build_browse_dir(app, app->root, 0, 0, 0);
+        if (app->selected >= (int)app->rows.len)
+            app->selected = (int)app->rows.len - 1;
+        if (app->selected < 0)
+            app->selected = 0;
     } else {
-        build_search_mt(app, qonly);
-    }
-
-    if (app->selected >= (int)app->rows.len)
-        app->selected = (int)app->rows.len - 1;
-    if (app->selected < 0)
+        reset_root_row(app);
         app->selected = 0;
-
-    if (qonly[0] != '\0' && app->rows.len > 1) {
-        int best_idx = 0;
-        int best_score = 0;
-        for (size_t i = 1; i < app->rows.len; i++) {
-            if (app->rows.items[i].score > best_score) {
-                best_score = app->rows.items[i].score;
-                best_idx = (int)i;
-            }
-        }
-        if (best_idx > 0) {
-            app->selected = best_idx;
-        }
+        app->scroll = 0;
+        start_search_mt(app, qonly);
+        sync_search_results(app, false);
     }
 }
 
@@ -2150,6 +2330,29 @@ static void render(App *app) {
     }
     sb_puts(sb, C_INPUT_BG);
     sb_puts(sb, "\x1b[K");
+    if (app->active_query[0] && (app->search_active || app->total_hits_shown > DISPLAY_HITS_CAP)) {
+        char status[64];
+        int sn = 0;
+        if (app->search_active) {
+            uint64_t sc = __atomic_load_n(&app->pool.scanned, __ATOMIC_RELAXED);
+            uint64_t ht = __atomic_load_n(&app->pool.hits_total, __ATOMIC_RELAXED);
+            sn = snprintf(status, sizeof(status), "... %llu / %llu",
+                          (unsigned long long)sc, (unsigned long long)ht);
+        } else {
+            sn = snprintf(status, sizeof(status), "top %d / %llu",
+                          DISPLAY_HITS_CAP, (unsigned long long)app->total_hits_shown);
+        }
+        size_t input_cols = utf8_strlen_n(app->search, app->search_len);
+        if (sn > 0 && app->term_cols > (int)input_cols + sn + 2) {
+            char spos[48];
+            int col_start = app->term_cols - sn;
+            snprintf(spos, sizeof(spos), "\x1b[%d;%dH", app->term_rows, col_start);
+            sb_puts(sb, spos);
+            sb_puts(sb, C_DIM);
+            sb_puts(sb, C_INPUT_BG);
+            sb_append(sb, status, (size_t)sn);
+        }
+    }
     sb_puts(sb, C_RESET);
 
     if (app->out_open) {
@@ -2186,6 +2389,8 @@ static void move_selection(App *app, int delta) {
     if (next < 0) next = 0;
     if (next >= (int)app->rows.len) next = (int)app->rows.len - 1;
     app->selected = next;
+    app->user_moved_sel = true;
+    snprintf(app->selected_path, sizeof(app->selected_path), "%s", app->rows.items[next].path);
 }
 
 static void chdir_to(App *app, const char *path, bool record_history) {
@@ -2491,6 +2696,7 @@ static void app_cleanup(App *app) {
         free(app->hist[i]);
     }
     free(app->hist);
+    free(app->snap_hits);
     free(app->rows.items);
     free(app->out_buf);
     free(app->render_buf.data);
@@ -2523,12 +2729,26 @@ int main(int argc, char **argv) {
             render(&app);
         }
 
-        unsigned char c;
-        ssize_t n = read(STDIN_FILENO, &c, 1);
-        if (n == 1) {
-            handle_key(&app, c);
-            if (!g_quit) render(&app);
-        } else if (n < 0 && errno != EINTR && errno != EAGAIN) {
+        if (app.search_active && sync_search_results(&app, false)) {
+            render(&app);
+        }
+
+        struct pollfd pfd;
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int timeout_ms = app.search_active ? 40 : 100;
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            unsigned char c;
+            ssize_t n = read(STDIN_FILENO, &c, 1);
+            if (n == 1) {
+                handle_key(&app, c);
+                if (!g_quit) render(&app);
+            } else if (n < 0 && errno != EINTR && errno != EAGAIN) {
+                break;
+            }
+        } else if (pr < 0 && errno != EINTR) {
             break;
         }
     }
