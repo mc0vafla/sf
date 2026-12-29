@@ -40,6 +40,10 @@
 #define DISPLAY_HITS_CAP 5000
 #define MAX_DEPTH_BITS   64
 #define PEEK_ITEMS       3
+#define PREVIEW_MAX_DIRS   6
+#define PREVIEW_MAX_DEPTH  3
+#define PREVIEW_MAX_ITEMS  4
+#define PREVIEW_ROW_BUDGET 10
 #define ARENA_BLOCK_SIZE (64u * 1024u)
 #define MAX_WORKERS      8
 #define LOCAL_Q_FLUSH    32
@@ -251,32 +255,6 @@ typedef struct {
     int16_t     depth;
 } QueueItem;
 
-typedef struct SNode {
-    const char    *name;
-    const char    *path;
-    const char    *link_target;
-    struct SNode  *first_child;
-    struct SNode  *next_sibling;
-    struct SNode **sorted_children;
-    uint32_t       name_len;
-    uint32_t       child_len;
-    int            self_score;
-    int            best_score;
-    uint8_t        flags;
-} SNode;
-
-typedef struct {
-    const SNode *parent;
-    SNode       *node;
-    uint32_t     hash;
-} HashSlot;
-
-typedef struct {
-    HashSlot *slots;
-    size_t    cap;
-    size_t    len;
-} SNodeMap;
-
 struct SearchPool;
 
 typedef struct {
@@ -313,8 +291,6 @@ typedef struct SearchPool {
     bool             shutdown;
     uint64_t         generation;
     CompiledQuery    cq;
-    Arena            tree_arena;
-    SNodeMap         node_map;
     pthread_mutex_t  mu;
     pthread_cond_t   cv_work;
     pthread_cond_t   cv_done;
@@ -359,6 +335,13 @@ static volatile sig_atomic_t g_quit    = 0;
 
 static inline bool is_dot_entry(const char *name) {
     return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+}
+
+static const char *short_path_name(const char *path) {
+    if (!path || !*path) return ".";
+    if (path[0] == '/' && path[1] == '\0') return "/";
+    const char *slash = strrchr(path, '/');
+    return (slash && slash[1] != '\0') ? (slash + 1) : path;
 }
 
 static size_t join_path_n(char *out, size_t out_sz, const char *dir, size_t dlen,
@@ -1331,206 +1314,6 @@ static void *search_worker(void *arg) {
     }
 }
 
-static uint32_t hash_parent_name(const SNode *parent, const char *name, size_t nlen) {
-    uint64_t h = (uint64_t)(uintptr_t)parent;
-    h ^= h >> 33;
-    h *= UINT64_C(0xff51afd7ed558ccd);
-    uint32_t fnv = (uint32_t)(h ^ (h >> 32));
-    for (size_t i = 0; i < nlen; i++) {
-        fnv ^= (unsigned char)name[i];
-        fnv *= 16777619u;
-    }
-    return fnv ? fnv : 1u;
-}
-
-static void snodemap_reset(SNodeMap *m) {
-    if (m->cap > 0) {
-        memset(m->slots, 0, m->cap * sizeof(HashSlot));
-    }
-    m->len = 0;
-}
-
-static void snodemap_grow(SNodeMap *m) {
-    size_t ncap = m->cap ? m->cap * 2 : 512;
-    HashSlot *nslots = calloc(ncap, sizeof(HashSlot));
-    if (!nslots) {
-        perror("calloc");
-        exit(1);
-    }
-    size_t mask = ncap - 1;
-    for (size_t i = 0; i < m->cap; i++) {
-        if (m->slots[i].node) {
-            size_t idx = m->slots[i].hash & mask;
-            while (nslots[idx].node) idx = (idx + 1) & mask;
-            nslots[idx] = m->slots[i];
-        }
-    }
-    free(m->slots);
-    m->slots = nslots;
-    m->cap = ncap;
-}
-
-static SNode *snodemap_find(const SNodeMap *m, const SNode *parent,
-                            const char *name, size_t nlen, uint32_t hash) {
-    if (m->cap == 0) return NULL;
-    size_t mask = m->cap - 1;
-    size_t idx = hash & mask;
-    while (m->slots[idx].node) {
-        if (m->slots[idx].hash == hash && m->slots[idx].parent == parent) {
-            const SNode *n = m->slots[idx].node;
-            if (n->name_len == nlen && memcmp(n->name, name, nlen) == 0) {
-                return m->slots[idx].node;
-            }
-        }
-        idx = (idx + 1) & mask;
-    }
-    return NULL;
-}
-
-static void snodemap_insert(SNodeMap *m, const SNode *parent, SNode *node, uint32_t hash) {
-    if ((m->len + 1) * 4 >= m->cap * 3) {
-        snodemap_grow(m);
-    }
-    size_t mask = m->cap - 1;
-    size_t idx = hash & mask;
-    while (m->slots[idx].node) idx = (idx + 1) & mask;
-    m->slots[idx].parent = parent;
-    m->slots[idx].node = node;
-    m->slots[idx].hash = hash;
-    m->len++;
-}
-
-static SNode *snode_new(Arena *a, const char *name, uint32_t name_len,
-                        const char *path, const char *link_target, uint8_t flags) {
-    SNode *n = arena_alloc(a, sizeof(SNode), _Alignof(SNode));
-    n->name = name;
-    n->path = path;
-    n->link_target = link_target;
-    n->first_child = NULL;
-    n->next_sibling = NULL;
-    n->sorted_children = NULL;
-    n->name_len = name_len;
-    n->child_len = 0;
-    n->self_score = 0;
-    n->best_score = 0;
-    n->flags = flags;
-    return n;
-}
-
-static int cmp_snode(const void *a, const void *b) {
-    const SNode *na = *(const SNode *const *)a;
-    const SNode *nb = *(const SNode *const *)b;
-    if (na->best_score != nb->best_score)
-        return (nb->best_score > na->best_score) ? 1 : -1;
-    return cmp_utf8_ci(na->name, nb->name);
-}
-
-static void snode_sort_rec(Arena *a, SNode *n) {
-    if (n->child_len == 0) {
-        if (n->self_score > n->best_score) n->best_score = n->self_score;
-        return;
-    }
-    SNode **arr = arena_alloc(a, (size_t)n->child_len * sizeof(SNode *), _Alignof(SNode *));
-    uint32_t idx = 0;
-    for (SNode *c = n->first_child; c; c = c->next_sibling) {
-        snode_sort_rec(a, c);
-        if (c->best_score > n->best_score) n->best_score = c->best_score;
-        arr[idx++] = c;
-    }
-    if (n->self_score > n->best_score) n->best_score = n->self_score;
-    if (n->child_len > 1) {
-        qsort(arr, n->child_len, sizeof(SNode *), cmp_snode);
-    }
-    n->sorted_children = arr;
-}
-
-static void insert_search_hit(Arena *a, SNodeMap *map, SNode *tree_root,
-                              const char *root_path, size_t root_len,
-                              const SearchHit *h) {
-    SNode *cur = tree_root;
-    char acc_path[PATH_MAX];
-    size_t acc_len = root_len;
-    if (acc_len >= sizeof(acc_path)) acc_len = sizeof(acc_path) - 1;
-    memcpy(acc_path, root_path, acc_len);
-    acc_path[acc_len] = '\0';
-
-    const char *p = h->rel;
-    const char *end = h->rel + h->rel_len;
-    while (p < end) {
-        const char *slash = memchr(p, '/', (size_t)(end - p));
-        bool is_leaf = (slash == NULL);
-        size_t seg_len = is_leaf ? (size_t)(end - p) : (size_t)(slash - p);
-
-        if (acc_len == 1 && acc_path[0] == '/') {
-            size_t copy = seg_len < sizeof(acc_path) - 2 ? seg_len : sizeof(acc_path) - 2;
-            memcpy(acc_path + 1, p, copy);
-            acc_len = 1 + copy;
-            acc_path[acc_len] = '\0';
-        } else {
-            if (acc_len < sizeof(acc_path) - 1) acc_path[acc_len++] = '/';
-            size_t rem = sizeof(acc_path) - 1 - acc_len;
-            size_t copy = seg_len < rem ? seg_len : rem;
-            memcpy(acc_path + acc_len, p, copy);
-            acc_len += copy;
-            acc_path[acc_len] = '\0';
-        }
-
-        uint32_t hash = hash_parent_name(cur, p, seg_len);
-        SNode *child = snodemap_find(map, cur, p, seg_len, hash);
-        if (!child) {
-            if (is_leaf) {
-                child = snode_new(a, h->rel + h->name_off, (uint32_t)seg_len,
-                                  h->path, h->link_target, h->flags);
-            } else {
-                const char *dname = arena_strdup_n(a, p, seg_len);
-                const char *dpath = arena_strdup_n(a, acc_path, acc_len);
-                child = snode_new(a, dname, (uint32_t)seg_len,
-                                  dpath, NULL, RF_DIR | RF_DIR_TARGET);
-            }
-            child->next_sibling = cur->first_child;
-            cur->first_child = child;
-            cur->child_len++;
-            snodemap_insert(map, cur, child, hash);
-        }
-
-        if (is_leaf) {
-            if (h->score > child->self_score) child->self_score = h->score;
-            if (h->score > child->best_score) child->best_score = h->score;
-            break;
-        }
-        cur = child;
-        p = slash + 1;
-    }
-}
-
-static void flatten_snode(App *app, const SNode *node, int depth, uint64_t mask,
-                          bool check_children) {
-    for (uint32_t i = 0; i < node->child_len; i++) {
-        const SNode *c = node->sorted_children[i];
-        bool is_last = (i == node->child_len - 1);
-
-        Row *r = row_list_push(&app->rows);
-        r->name = arena_strdup_n(&app->row_arena, c->name, c->name_len);
-        r->path = arena_strdup(&app->row_arena, c->path);
-        r->link_target = c->link_target ? arena_strdup(&app->row_arena, c->link_target) : NULL;
-        r->depth = (int16_t)depth;
-        r->branch_mask = mask;
-        r->score = c->self_score;
-        r->flags = c->flags | (is_last ? RF_LAST : 0);
-
-        if ((c->flags & RF_DIR) && !(c->flags & RF_SYMLINK)) {
-            if (c->child_len > 0) {
-                uint64_t next_mask = mask;
-                if (!is_last && depth < MAX_DEPTH_BITS)
-                    next_mask |= (UINT64_C(1) << depth);
-                flatten_snode(app, c, depth + 1, next_mask, check_children);
-            } else if (check_children && dir_has_children(c->path)) {
-                r->flags |= RF_HAS_MORE;
-            }
-        }
-    }
-}
-
 static int detect_worker_count(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n < 2) return 2;
@@ -1605,8 +1388,6 @@ static void pool_destroy(SearchPool *pool) {
     free(pool->args);
     free(pool->threads);
     free(pool->q);
-    free(pool->node_map.slots);
-    arena_free(&pool->tree_arena);
     pthread_cond_destroy(&pool->cv_done);
     pthread_cond_destroy(&pool->cv_work);
     pthread_mutex_destroy(&pool->mu);
@@ -1631,7 +1412,7 @@ static void reset_root_row(App *app) {
     app->rows.len = 0;
     arena_reset(&app->row_arena);
     Row *root = row_list_push(&app->rows);
-    root->name = arena_strdup(&app->row_arena, app->root);
+    root->name = arena_strdup(&app->row_arena, short_path_name(app->root));
     root->path = arena_strdup(&app->row_arena, app->root);
     root->flags = RF_DIR | RF_DIR_TARGET | RF_ROOT;
     root->depth = -1;
@@ -1683,6 +1464,238 @@ static void start_search_mt(App *app, const char *qonly) {
     app->last_refresh_ms = monotonic_ms();
 }
 
+static void shorten_dir_display(const char *dir, size_t dir_len, size_t max_cols,
+                                char *out, size_t out_sz) {
+    if (out_sz == 0) return;
+    if (dir_len == 0) {
+        out[0] = '\0';
+        return;
+    }
+    size_t cols = utf8_strlen_n(dir, dir_len);
+    if (cols <= max_cols || max_cols < 8) {
+        size_t copy = dir_len < out_sz - 1 ? dir_len : out_sz - 1;
+        memcpy(out, dir, copy);
+        out[copy] = '\0';
+        return;
+    }
+
+    const char *prefix = ".../";
+    size_t prefix_len = 4;
+    size_t budget = max_cols > prefix_len ? max_cols - prefix_len : 1;
+
+    const char *best = NULL;
+    for (size_t i = 0; i < dir_len; i++) {
+        if (dir[i] == '/' && i + 1 < dir_len) {
+            size_t tail_len = dir_len - (i + 1);
+            if (utf8_strlen_n(dir + i + 1, tail_len) <= budget) {
+                best = dir + i + 1;
+                break;
+            }
+        }
+    }
+
+    if (best) {
+        size_t tail_len = (size_t)((dir + dir_len) - best);
+        if (prefix_len + tail_len < out_sz) {
+            memcpy(out, prefix, prefix_len);
+            memcpy(out + prefix_len, best, tail_len);
+            out[prefix_len + tail_len] = '\0';
+            return;
+        }
+    }
+
+    const char *last_slash = NULL;
+    for (size_t i = dir_len; i > 0; i--) {
+        if (dir[i - 1] == '/') {
+            last_slash = dir + i - 1;
+            break;
+        }
+    }
+    const char *tail = last_slash ? (last_slash + 1) : dir;
+    size_t tail_len = (size_t)((dir + dir_len) - tail);
+    size_t copy = tail_len;
+    if (prefix_len + copy >= out_sz) copy = out_sz - prefix_len - 1;
+    memcpy(out, prefix, prefix_len);
+    memcpy(out + prefix_len, tail, copy);
+    out[prefix_len + copy] = '\0';
+}
+
+static void emit_dir_preview(App *app, const char *dir_path, int depth,
+                             uint64_t mask, int depth_left, int *budget) {
+    if (depth_left <= 0 || *budget <= 0) return;
+
+    Arena tmp = {0};
+    size_t count = 0;
+    DirEntry *entries = read_dir_sorted(dir_path, &count, &tmp);
+    if (!entries || count == 0) {
+        free(entries);
+        arena_free(&tmp);
+        return;
+    }
+
+    int max_items = (depth_left >= PREVIEW_MAX_DEPTH) ? PREVIEW_MAX_ITEMS : 3;
+    if (max_items > *budget) max_items = *budget;
+    if (max_items <= 0) {
+        free(entries);
+        arena_free(&tmp);
+        return;
+    }
+
+    bool show_unlisted = ((int)count > max_items);
+    size_t limit = show_unlisted ? (size_t)max_items : count;
+
+    for (size_t i = 0; i < limit; i++) {
+        DirEntry *e = &entries[i];
+        bool is_last = (!show_unlisted && i == limit - 1);
+
+        Row *r = row_list_push(&app->rows);
+        r->name = arena_strdup(&app->row_arena, e->name);
+        r->path = arena_strdup(&app->row_arena, e->path);
+        r->link_target = e->link_target ? arena_strdup(&app->row_arena, e->link_target) : NULL;
+        r->depth = (int16_t)depth;
+        r->branch_mask = mask;
+        r->score = 0;
+        if (e->is_dir) r->flags |= RF_DIR;
+        if (e->is_dir_target) r->flags |= RF_DIR_TARGET;
+        if (e->is_symlink) r->flags |= RF_SYMLINK;
+        if (is_last) r->flags |= RF_LAST;
+        (*budget)--;
+
+        if (e->is_dir && !e->is_symlink) {
+            if (depth_left > 1 && *budget > 0) {
+                uint64_t next_mask = mask;
+                if (!is_last && depth < MAX_DEPTH_BITS) {
+                    next_mask |= (UINT64_C(1) << depth);
+                }
+                emit_dir_preview(app, e->path, depth + 1, next_mask, depth_left - 1, budget);
+            } else if (dir_has_children(e->path)) {
+                r->flags |= RF_HAS_MORE;
+            }
+        }
+    }
+
+    if (show_unlisted) {
+        Row *r = row_list_push(&app->rows);
+        char buf[64];
+        int bn = snprintf(buf, sizeof(buf), "%zu unlisted", count - limit);
+        r->name = arena_strdup_n(&app->row_arena, buf, bn > 0 ? (size_t)bn : 0);
+        r->path = arena_strdup(&app->row_arena, dir_path);
+        r->depth = (int16_t)depth;
+        r->branch_mask = mask;
+        r->flags = RF_UNLISTED | RF_LAST;
+        if (*budget > 0) (*budget)--;
+    }
+
+    free(entries);
+    arena_free(&tmp);
+}
+
+static int build_flat_search_rows(App *app, size_t use_count) {
+    if (use_count == 0) return 0;
+
+    size_t max_dir_cols = (app->term_cols > 12) ? (size_t)(app->term_cols - 6) : 40;
+    size_t root_len = strlen(app->root);
+
+    int best_score = app->snap_hits[0].score;
+    int previewed_dirs = 0;
+
+    int first_hit_idx = 0;
+    const char *prev_dir = NULL;
+    size_t prev_dir_len = 0;
+    bool have_prev = false;
+    size_t last_group_row = (size_t)-1;
+
+    for (size_t i = 0; i < use_count; i++) {
+        const SearchHit *h = &app->snap_hits[i];
+        size_t dir_len = (h->name_off > 0 && h->rel[h->name_off - 1] == '/')
+                         ? (size_t)(h->name_off - 1)
+                         : (size_t)h->name_off;
+        const char *name = h->rel + h->name_off;
+        size_t name_len = (h->rel_len >= h->name_off)
+                          ? (size_t)(h->rel_len - h->name_off)
+                          : strlen(name);
+
+        bool same_group = have_prev && (dir_len == prev_dir_len) &&
+                          (dir_len == 0 || memcmp(h->rel, prev_dir, dir_len) == 0);
+
+        bool next_same_group = false;
+        if (i + 1 < use_count) {
+            const SearchHit *nh = &app->snap_hits[i + 1];
+            size_t ndir_len = (nh->name_off > 0 && nh->rel[nh->name_off - 1] == '/')
+                              ? (size_t)(nh->name_off - 1)
+                              : (size_t)nh->name_off;
+            next_same_group = (ndir_len == dir_len) &&
+                              (dir_len == 0 || memcmp(nh->rel, h->rel, dir_len) == 0);
+        }
+        bool is_last_hit = !next_same_group;
+
+        if (!same_group) {
+            if (dir_len > 0) {
+                char short_dir[PATH_MAX];
+                shorten_dir_display(h->rel, dir_len, max_dir_cols,
+                                    short_dir, sizeof(short_dir));
+
+                char full_dir[PATH_MAX];
+                join_path_n(full_dir, sizeof(full_dir),
+                            app->root, root_len, h->rel, dir_len);
+
+                Row *dr = row_list_push(&app->rows);
+                dr->name = arena_strdup(&app->row_arena, short_dir);
+                dr->path = arena_strdup(&app->row_arena, full_dir);
+                dr->depth = 0;
+                dr->branch_mask = 0;
+                dr->score = 0;
+                dr->flags = RF_DIR | RF_DIR_TARGET;
+                last_group_row = app->rows.len - 1;
+            } else {
+                last_group_row = (size_t)-1;
+            }
+            prev_dir = h->rel;
+            prev_dir_len = dir_len;
+            have_prev = true;
+        }
+
+        int hit_depth = (dir_len > 0) ? 1 : 0;
+        uint64_t hit_mask = (dir_len > 0) ? UINT64_C(1) : 0;
+
+        Row *r = row_list_push(&app->rows);
+        r->name = arena_strdup_n(&app->row_arena, name, name_len);
+        r->path = arena_strdup(&app->row_arena, h->path);
+        r->link_target = h->link_target ? arena_strdup(&app->row_arena, h->link_target) : NULL;
+        r->depth = (int16_t)hit_depth;
+        r->branch_mask = hit_mask;
+        r->score = h->score;
+        r->flags = h->flags | (is_last_hit ? RF_LAST : 0);
+        size_t hit_row_idx = app->rows.len - 1;
+
+        if (first_hit_idx == 0) {
+            first_hit_idx = (int)hit_row_idx;
+        }
+
+        if ((h->flags & RF_DIR) && !(h->flags & RF_SYMLINK) &&
+            previewed_dirs < PREVIEW_MAX_DIRS &&
+            h->score >= best_score - 80) {
+            uint64_t child_mask = hit_mask;
+            if (!is_last_hit && hit_depth < MAX_DEPTH_BITS) {
+                child_mask |= (UINT64_C(1) << hit_depth);
+            }
+            int preview_budget = PREVIEW_ROW_BUDGET;
+            emit_dir_preview(app, h->path, hit_depth + 1, child_mask,
+                             PREVIEW_MAX_DEPTH, &preview_budget);
+            previewed_dirs++;
+        }
+    }
+
+    if (last_group_row != (size_t)-1) {
+        app->rows.items[last_group_row].flags |= RF_LAST;
+        for (size_t k = last_group_row + 1; k < app->rows.len; k++) {
+            app->rows.items[k].branch_mask &= ~UINT64_C(1);
+        }
+    }
+
+    return first_hit_idx;
+}
+
 static bool sync_search_results(App *app, bool force) {
     SearchPool *pool = &app->pool;
     if (!pool->initialized || !app->search_active) return false;
@@ -1714,7 +1727,7 @@ static bool sync_search_results(App *app, bool force) {
     app->last_seen_scanned = scanned;
 
     if (!force && !finished && !new_hits) {
-        return true; /* only counter updated */
+        return true; 
     }
 
     size_t total = 0;
@@ -1750,29 +1763,14 @@ static bool sync_search_results(App *app, bool force) {
     app->last_seen_hits = (uint64_t)copied;
     app->total_hits_shown = (uint64_t)copied;
 
-    size_t use_count = copied;
-    if (use_count > DISPLAY_HITS_CAP) {
+    if (copied > 1) {
         qsort(app->snap_hits, copied, sizeof(SearchHit), cmp_search_hit_desc);
-        use_count = DISPLAY_HITS_CAP;
     }
+    size_t use_count = copied > DISPLAY_HITS_CAP ? DISPLAY_HITS_CAP : copied;
 
     reset_root_row(app);
 
-    size_t root_len = strlen(app->root);
-    arena_reset(&pool->tree_arena);
-    snodemap_reset(&pool->node_map);
-    SNode *tree_root = snode_new(&pool->tree_arena, app->root, (uint32_t)root_len,
-                                 app->root, NULL, RF_DIR | RF_DIR_TARGET);
-
-    for (size_t j = 0; j < use_count; j++) {
-        insert_search_hit(&pool->tree_arena, &pool->node_map,
-                          tree_root, app->root, root_len, &app->snap_hits[j]);
-    }
-
-    if (tree_root->child_len > 0) {
-        snode_sort_rec(&pool->tree_arena, tree_root);
-        flatten_snode(app, tree_root, 0, 0, (copied <= 200));
-    }
+    int first_hit_idx = build_flat_search_rows(app, use_count);
 
     if (app->user_moved_sel && app->selected_path[0]) {
         int found_idx = -1;
@@ -1787,16 +1785,9 @@ static bool sync_search_results(App *app, bool force) {
         } else if (app->selected >= (int)app->rows.len) {
             app->selected = (int)app->rows.len - 1;
         }
-    } else if (app->rows.len > 1) {
-        int best_idx = 0;
-        int best_score = 0;
-        for (size_t i = 1; i < app->rows.len; i++) {
-            if (app->rows.items[i].score > best_score) {
-                best_score = app->rows.items[i].score;
-                best_idx = (int)i;
-            }
-        }
-        if (best_idx > 0) app->selected = best_idx;
+    } else if (first_hit_idx > 0) {
+        app->selected = first_hit_idx;
+        app->scroll = 0;
     }
 
     if (app->selected >= (int)app->rows.len)
@@ -2286,6 +2277,10 @@ static void render(App *app) {
             } else if (r->flags & RF_SYMLINK) {
                 sb_append_name(sb, r->name, C_LINK, bg,
                                (r->score > 0 ? hl_query : NULL));
+                if (r->flags & RF_DIR_TARGET) {
+                    sb_puts(sb, C_DIR);
+                    sb_puts(sb, "/");
+                }
                 if (r->link_target) {
                     sb_puts(sb, C_LINK);
                     sb_puts(sb, " -> ");
@@ -2295,6 +2290,8 @@ static void render(App *app) {
             } else if (r->flags & RF_DIR) {
                 sb_append_name(sb, r->name, C_DIR, bg,
                                (r->score > 0 ? hl_query : NULL));
+                sb_puts(sb, C_DIR);
+                sb_puts(sb, "/");
                 if (r->flags & RF_HAS_MORE) {
                     sb_puts(sb, C_DIM);
                     sb_puts(sb, " ..");
@@ -2757,3 +2754,4 @@ int main(int argc, char **argv) {
     app_cleanup(&app);
     return 0;
 }
+
