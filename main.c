@@ -2333,7 +2333,7 @@ static void render(App *app) {
         if (app->search_active) {
             uint64_t sc = __atomic_load_n(&app->pool.scanned, __ATOMIC_RELAXED);
             uint64_t ht = __atomic_load_n(&app->pool.hits_total, __ATOMIC_RELAXED);
-            sn = snprintf(status, sizeof(status), "... %llu / %llu",
+            sn = snprintf(status, sizeof(status), "%llu / %llu",
                           (unsigned long long)sc, (unsigned long long)ht);
         } else {
             sn = snprintf(status, sizeof(status), "top %d / %llu",
@@ -2754,4 +2754,3 @@ int main(int argc, char **argv) {
     app_cleanup(&app);
     return 0;
 }
-
